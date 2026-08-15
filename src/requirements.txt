@@ -1,0 +1,25 @@
+# Runtime dependencies shared by local installs, packaging, and Docker.
+# Pydantic validates configuration, fleet metadata and model routing contracts.
+# Connection accounting and measured routing reuse the standard library.
+# Swagger UI 5.33.1 assets are bundled in docs/vendor/swagger-ui.
+# Shared CSS, fonts and branding adapted from SUSI Builder are bundled in docs/.
+# Request monitoring uses stdlib locks, bounded deques and UTC/monotonic clocks;
+# its histogram uses browser-native SVG without charting dependencies.
+fastapi>=0.115,<1
+pydantic>=2.12,<3
+uvicorn>=0.30,<1
+# Uvicorn uses websockets for browser Realtime speech connections.
+websockets>=13,<18
+python-multipart>=0.0.20,<1
+werkzeug>=3.1,<4
+requests>=2.32,<3
+requests-toolbelt>=1,<2
+# Chat/STT/TTS discovery and JSON/SSE, multipart and WAV proxying, including HTTPS/Bearer endpoints,
+# use a lifespan-owned asynchronous HTTPX client with TLS verification.
+# Chat forwarding and calibration use the vendored llm_client with the shared HTTPX pool.
+# Ollama TTS reuses HTTPX; PCM WAV validation/timing use stdlib struct and clocks.
+# First-use Ollama model checks and pulls also use the shared HTTPX client.
+httpx>=0.27,<1
+psutil>=5.9,<8
+openai-whisper==20250625
+vosk>=0.3.44,<1

@@ -1,8 +1,10 @@
 .git
+**/.DS_Store
 .venv
-__pycache__
-*.py[cod]
-*.egg-info
+**/__pycache__
+**/*.py[cod]
+**/*.egg-info
+**/logs
 .pytest_cache
 build
 dist
@@ -10,3 +12,4 @@ data
 space
 test
 tests
+/config.json

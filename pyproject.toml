@@ -14,19 +14,39 @@ dynamic = ["dependencies", "optional-dependencies"]
 susi-brain = "susi_brain.cli:main"
 susi-compute = "susi_brain.cli:compute_main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+include-package-data = false
+packages = [
+    "susi_brain",
+    "susi_brain.chat",
+    "susi_brain.stt",
+    "susi_brain.tts",
+    "susi_brain.shared",
+    "susi_brain.shared.config",
+    "susi_brain.shared.http",
+    "susi_brain.shared.observability",
+    "susi_brain.shared.web",
+    "susi_brain.shared.web.docs",
+]
+
+[tool.setuptools.package-dir]
+"susi_brain" = "src"
+"susi_brain.shared.web.docs" = "docs"
 
 [tool.setuptools.dynamic]
-dependencies = {file = ["src/susi_brain/compute/requirements.txt"]}
+dependencies = {file = ["src/requirements.txt"]}
 
 [tool.setuptools.dynamic.optional-dependencies]
 dev = {file = ["requirements-dev.txt"]}
 
 [tool.setuptools.package-data]
-"susi_brain.compute" = ["fixtures/*.png"]
-"susi_brain.shared" = ["NOTICE.md", "licenses/*.txt", "web/static/*", "web/static/vendor/swagger-ui/*", "web/static/vendor/webtui-0.1.10/*.css", "web/static/vendor/webtui-0.1.10/utils/*.css", "web/static/vendor/webtui-0.1.10/components/*.css", "web/static/vendor/ibm-plex-mono-2.5.0/*.woff2", "web/static/vendor/manifest.json"]
+"susi_brain" = ["README.md", "requirements.txt", "swagger.yaml"]
+"susi_brain.chat" = ["fixtures/*.png"]
+"susi_brain.shared" = ["NOTICE.md", "licenses/*.txt"]
+"susi_brain.shared.web.docs" = [
+    "*.css", "*.html", "*.js", "*.svg", "css/*.css", "fonts/*.woff2", "img/*.png", "img/*.webp",
+    "vendor/swagger-ui/*",
+]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "test/test_chat_proxy.py", "test/test_calibration.py", "test/test_compute_web.py", "test/test_monitoring.py", "test/test_daily_log.py", "test/test_speech_proxy.py", "test/test_stream_metadata.py"]
-pythonpath = ["src"]
+testpaths = ["tests", "test/test_chat_proxy.py", "test/test_fleet.py", "test/test_calibration.py", "test/test_compute_web.py", "test/test_monitoring.py", "test/test_daily_log.py", "test/test_speech_proxy.py", "test/test_stream_metadata.py"]

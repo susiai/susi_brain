@@ -1,12 +1,14 @@
 include requirements*.txt
 include conftest.py
-include src/susi_brain/compute/requirements.txt
+include Dockerfile
+include run.sh
+include src/requirements.txt
 recursive-include config *.json
-recursive-include docker *.Dockerfile
 recursive-include scripts *.py
 recursive-include src *.md *.yaml
-recursive-include src/susi_brain/shared/web/static *
-recursive-include src/susi_brain/compute/fixtures *.png
-recursive-include src/susi_brain/shared/licenses *.txt
+recursive-include docs *
+recursive-include src/chat/fixtures *.png
+recursive-include src/shared/licenses *.txt
 recursive-include test *.py *.sh *.html *.wav *.mjs
 prune tests
+global-exclude .DS_Store
