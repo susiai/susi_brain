@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT))
 
 
 def main():
@@ -13,11 +13,11 @@ def main():
     parser.add_argument("--check", action="store_true", help="Fail if the saved specification differs.")
     args = parser.parse_args()
     import yaml
-    from susi_brain.compute.main import create_compute_app
-    from susi_brain.compute.config import ComputeSettings
+    from src.main import create_compute_app
+    from src.config import ComputeSettings
 
     schema = create_compute_app(ComputeSettings()).openapi()
-    target = ROOT / "src" / "susi_brain" / "compute" / "swagger.yaml"
+    target = ROOT / "src" / "swagger.yaml"
     if args.check:
         if not target.is_file() or yaml.safe_load(target.read_text()) != schema:
             parser.exit(1, "Compute specification is stale; run scripts/export_compute_openapi.py.\n")
