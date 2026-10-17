@@ -1,4 +1,4 @@
-"""Check triton_llmlb-compatible routing fields and the unparsed middle fast path."""
+"""Verify the public completion envelope across streaming and chunk boundaries."""
 
 import asyncio
 import json
@@ -7,10 +7,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from susi_brain.compute import stream_metadata
-from susi_brain.compute.config import ComputeSettings
-from susi_brain.compute.main import create_compute_app
-from susi_brain.compute.text_service import ChatStream
+from src.chat import stream_metadata
+from src.config import ComputeSettings
+from src.main import create_compute_app
+from src.chat.text_service import ChatStream
 
 METADATA = {'modelname': 'Mödel', 'compute_group': 'smart', 'compute_hostname': 'inference.example', 'request_bytes': 1234}
 FIRST = b'data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":null}]}\n'
@@ -24,63 +24,25 @@ def payloads(output):
 
 
 @pytest.mark.parametrize('split', [1, 2, 7, 10000])
-def test_first_and_terminal_objects_are_annotated_and_middle_usage_and_framing_are_untouched(monkeypatch, split):
-    source = b': heartbeat\r\n\r\n' + FIRST + b'\n' + MIDDLE + b'\r\n' + TERMINAL + b'\n' + USAGE + b'\ndata: [DONE]'
-    decoder, parsed = stream_metadata.StreamMetadata(METADATA), []
-    original = stream_metadata.loads
-    def counted(value):
-        parsed.append(value)
-        return original(value)
-    monkeypatch.setattr(stream_metadata, 'loads', counted)
-    result = b''.join(output for offset in range(0, len(source), split) for output in decoder.feed(source[offset:offset + split]))
-    result += b''.join(decoder.feed(b'', final=True))
-    assert len(parsed) == 2  # Role-only first and terminal; never middle content/usage.
-    first, middle, last, usage = payloads(result)
-    for key, value in METADATA.items():
-        assert first[key] == last[key] == value
-        assert key not in middle and key not in usage
-    assert first['choices'] == json.loads(FIRST[5:])['choices']
-    assert last['choices'] == json.loads(TERMINAL[5:])['choices']
-    assert MIDDLE + b'\r\n' in result and USAGE + b'\ndata: [DONE]' in result
-    assert result.startswith(b': heartbeat\r\n\r\n')
-    assert decoder.done and decoder.terminal_annotated
-
-
-def test_one_event_can_be_first_and_terminal_and_is_parsed_once(monkeypatch):
-    calls, original = [], stream_metadata.loads
-    def counted(value):
-        calls.append(value)
-        return original(value)
-    monkeypatch.setattr(stream_metadata, 'loads', counted)
-    decoder = stream_metadata.StreamMetadata(METADATA)
-    result = b''.join(decoder.feed(TERMINAL + b'\ndata: [DONE]\n\n'))
-    assert len(calls) == 1
-    assert payloads(result)[0]['modelname'] == METADATA['modelname']
-    assert result.endswith(b'data: [DONE]\n\n')
-
-
-def test_invalid_nonobject_data_and_escaped_finish_reason_are_not_rewritten():
-    # The sibling attempts the first data payload once, even when it is invalid.
-    invalid = b'data: {not-json}\r\ndata: null\ndata: [1,2]\n'
-    middle = b'data: {"choices":[{"delta":{"content":"\\\"finish_reason\\\": \\\"stop\\\""},"finish_reason":null}]}\n'
-    decoder = stream_metadata.StreamMetadata(METADATA)
-    output = b''.join(decoder.feed(invalid + middle + TERMINAL + b'\ndata: [DONE]\n\n'))
-    assert output.startswith(invalid + middle)
-    assert output.count(b'"modelname"') == 1
-    annotated = next(line for line in output.splitlines() if b'"modelname"' in line)
-    assert json.loads(annotated[5:])['modelname'] == METADATA['modelname']
-
-
 @pytest.mark.parametrize('newline', [b'\n', b'\r', b'\r\n'])
-def test_unterminated_eof_unicode_and_duplicate_terminal_annotations(newline):
-    first = 'data: {"choices":[{"delta":{"content":"Grüße 👋"}}]}'.encode() + newline
-    terminal = TERMINAL.rstrip(b'\n') + newline
-    decoder = stream_metadata.StreamMetadata(METADATA)
-    output = b''.join(decoder.feed(first + terminal + terminal + b'data: tail without newline'))
-    output += b''.join(decoder.feed(b'', final=True))
-    assert output.count(b'"modelname"') == 2
-    assert 'Grüße 👋' in output.decode()
-    assert output.endswith(terminal + b'data: tail without newline')
+def test_every_chunk_uses_the_alias_and_preserves_choices_and_usage(split, newline):
+    events = [json.loads(line[5:]) for line in (FIRST, MIDDLE, TERMINAL, USAGE)]
+    source = b''.join(b'data: ' + json.dumps(dict(value, model='private', **METADATA)).encode() + newline * 2
+                      for value in events) + b'data: [DONE]'
+    decoder = stream_metadata.StreamMetadata('small', 'chatcmpl-test', 8192)
+    result = b''.join(part for i in range(0, len(source), split) for part in decoder.feed(source[i:i+split]))
+    assert decoder.done and b'private' not in result and b'compute_hostname' not in result
+    rows = payloads(result)
+    assert [row['choices'] for row in rows] == [value['choices'] for value in events]
+    assert rows[-1]['usage'] == events[-1]['usage']
+    assert all(row['model'] == 'small' and row['id'] == 'chatcmpl-test' for row in rows)
+
+
+@pytest.mark.parametrize('invalid', [b'{broken}', b'null', b'[]'])
+def test_invalid_provider_data_never_reaches_the_client(invalid):
+    decoder = stream_metadata.StreamMetadata('smart', 'id', 200)
+    with pytest.raises(ValueError):
+        list(decoder.feed(b'data: ' + invalid + b'\n\n'))
 
 
 @pytest.mark.parametrize('done', [b'data: [DONE]\n\n', b'data: [DONE]'])
@@ -98,7 +60,7 @@ def test_done_closes_upstream_and_releases_reservation_without_waiting_for_eof(d
             def release(self):
                 self.releases += 1
         upstream, connection, bodies = Held(), Connection(), []
-        response = ChatStream(httpx.Response(200, stream=upstream), metadata=METADATA, connection=connection)
+        response = ChatStream(httpx.Response(200, stream=upstream), alias='smart', request_id='id', connection=connection)
         async def send(message):
             if message['type'] == 'http.response.body':
                 bodies.append(message.get('body', b''))
@@ -106,7 +68,7 @@ def test_done_closes_upstream_and_releases_reservation_without_waiting_for_eof(d
             return {'type': 'http.disconnect'}
         await asyncio.wait_for(response({'type': 'http', 'asgi': {'spec_version': '2.4'}}, receive, send), 1)
         assert upstream.closed and connection.releases == 1
-        assert b''.join(bodies).endswith(done)
+        assert b''.join(bodies).endswith(b'data: [DONE]\n\n')
     asyncio.run(scenario())
 
 
@@ -136,12 +98,11 @@ def test_proxy_metadata_uses_selected_target_and_exact_incoming_utf8_body_not_he
         response = client.post('/proxy/v1/chat/completions', content=raw, headers={'Content-Type': 'application/json'})
         assert response.status_code == 200
         first, middle, last, usage = payloads(response.content)
-        expected = {'modelname': 'MÖDEL', 'compute_group': 'smart', 'compute_hostname': 'llm.example', 'request_bytes': len(raw)}
-        for key, value in expected.items():
-            assert first[key] == last[key] == value
-            assert key not in middle and key not in usage
-        assert first['model'] == last['model'] == 'provider-alias'
+        assert all(event['model'] == 'smart' for event in (first, middle, last, usage))
+        assert all(key not in response.text for key in METADATA)
         assert received[0]['model'] == 'MÖDEL' and 'stream_options' not in received[0]
         assert 'endpoint-secret' not in response.text and ':8443' not in response.text
-        assert json.loads(response.headers['x-compute-target'])['model'] == 'MÖDEL'
+        assert 'x-compute-target' not in response.headers
+        log = client.get('/proxy/api/v1/compute/monitoring/chat-requests').json()['requests'][0]
+        assert log['target_model'] == 'MÖDEL' and log['request_bytes'] == len(raw)
         assert client.get('/proxy/api/v1/compute/chat/connections').json()['active_connections'] == 0

@@ -10,11 +10,12 @@ import pytest
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 
-from susi_brain.compute.calibration import EndpointCalibration, FORM_CASES, VISION_IMAGE
-from susi_brain.compute.calibration_api import SNAPSHOT
-from susi_brain.compute.config import ComputeSettings
-from susi_brain.compute.main import create_compute_app
-from susi_brain.compute.text_service import ChatCompletion
+from src.chat import llm_client
+from src.calibration import EndpointCalibration, FORM_CASES, VISION_IMAGE
+from src.calibration_api import SNAPSHOT
+from src.config import ComputeSettings
+from src.main import create_compute_app
+from src.chat.text_service import ChatCompletion
 
 PATH = '/api/v1/compute/calibration'
 
@@ -153,6 +154,40 @@ def wait(client, condition=None):
 
 def records(snapshot):
     return [record for values in snapshot['results'].values() for record in values.values()]
+
+
+def test_proxy_and_all_chat_probes_dispatch_typed_tasks_through_the_same_client(monkeypatch):
+    app, provider = setup_app(endpoints=[{'url': 'https://second/api/v1', 'api_key': 'second-test-key'}],
+                              smart=['smart-model'], small=[])
+    calls = []
+    send = llm_client.openai_api_chat_async
+
+    async def capture(endpoint, task, **kwargs):
+        assert isinstance(endpoint, llm_client.Endpoint)
+        assert isinstance(task, llm_client.Task)
+        assert endpoint.url == 'https://second/api/v1/chat/completions'
+        assert endpoint.model_name == 'smart-model' and 'second-test-key' not in repr(endpoint)
+        calls.append((endpoint, task, kwargs['client']))
+        return await send(endpoint, task, **kwargs)
+
+    monkeypatch.setattr(llm_client, 'openai_api_chat_async', capture)
+    messages = [{'role': 'system', 'content': 'Use the tool result.'},
+                {'role': 'assistant', 'tool_calls': [{'id': 'call-1', 'type': 'function',
+                 'function': {'name': 'lookup', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': 'call-1', 'content': '42'},
+                {'role': 'user', 'content': 'Summarize.'}]
+    payload = {'model': 'smart', 'messages': messages, 'provider_option': {'nested': True}}
+    with TestClient(app) as client:
+        assert client.post(PATH, json={}).status_code == 202
+        assert wait(client)['run']['state'] == 'completed'
+        reply = client.post('/v1/chat/completions', json=payload)
+        assert reply.is_success and reply.json()['model'] == 'smart'
+    kinds = [kind for _, _, kind in provider.events if kind != 'discovery']
+    assert kinds == ['availability', 'forms', 'forms', 'forms', 'vision', 'thinking', 'speed', 'availability']
+    assert len(calls) == len(kinds) and len({id(pool) for _, _, pool in calls}) == 1
+    endpoint, task, _ = calls[-1]
+    assert reply.json()['id'] == task.id and endpoint.store_name == 'smart'
+    assert task.request_body(endpoint) == {**payload, 'model': 'smart-model'}
 
 
 def test_ranked_model_calibration_drives_endpoint_and_model_selection():

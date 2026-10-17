@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 
-const source = await readFile(new URL('../src/susi_brain/shared/web/static/tts.js', import.meta.url));
+const source = await readFile(new URL('../docs/tts.js', import.meta.url));
 const {readSpeech, waveHeader, mountTTS} = await import('data:text/javascript;base64,' + source.toString('base64'));
 
 function wav(unknown = false) {
@@ -51,7 +51,7 @@ test('a stream failure cancels and releases its reader', async () => {
   assert.ok(cancelled && released);
 });
 
-function fixture(t, fetch, snapshot = {speech_models: [{name: 'phonon', voice: 'default'}], results: {}}) {
+function fixture(t, fetch) {
   const nodes = [], revoked = [];
   class Element extends EventTarget {
     constructor(tag, text = '', attributes = {}) {
@@ -69,7 +69,7 @@ function fixture(t, fetch, snapshot = {speech_models: [{name: 'phonon', voice: '
   t.mock.method(globalThis, 'fetch', fetch);
   t.mock.method(URL, 'createObjectURL', () => 'blob:test-audio');
   t.mock.method(URL, 'revokeObjectURL', value => revoked.push(value));
-  const view = mountTTS({panel: new Element('panel'), root: '/proxy/api/v1/compute', snapshot,
+  const view = mountTTS({panel: new Element('panel'), root: '/proxy/api/v1/compute',
     node: (...args) => new Element(...args), table: () => new Element('table')});
   t.after(() => { view.dispose(); if (window) Object.defineProperty(globalThis, 'window', window); else delete globalThis.window; });
   const find = label => nodes.find(node => node.attributes['aria-label'] === label || node.attributes.id === label)
@@ -89,8 +89,8 @@ test('only explicit generation calls the prefixed API; playback URLs are release
   let calls = 0;
   const f = fixture(t, async (url, options) => {
     calls++;
-    assert.equal(url, '/proxy/v1/audio/speech');
-    assert.deepEqual(JSON.parse(options.body), {model: 'phonon', voice: 'default', input: 'Grüße.', response_format: 'wav'});
+    assert.equal(url, '/proxy/api/v1/compute/speech');
+    assert.deepEqual(JSON.parse(options.body), {model: 'small', input: 'Grüße.', response_format: 'wav'});
     return new Response(wav(true), {headers: {'Content-Type': 'audio/wav'}});
   });
   assert.equal(calls, 0);
@@ -103,12 +103,9 @@ test('only explicit generation calls the prefixed API; playback URLs are release
   assert.equal(f.find('Speech playback').paused, true);
 });
 
-test('metadata refresh supplies voices without triggering inference; invalid input stays local', t => {
+test('the playground offers the public aliases and rejects oversized input locally', t => {
   const f = fixture(t, () => assert.fail('No generation expected.'));
-  f.view.update({speech_models: [{name: 'phonon', voice: 'default'}], results: {endpoint: {
-    'phonon:latest': {task: 'speech', model: 'phonon:latest', speech: {voices: ['default', 'Fréya <plain text>']}},
-  }}});
-  assert.equal(f.find('Voice').children[1].textContent, 'Fréya <plain text>');
+  assert.deepEqual(f.find('Speech model').children.map(option => option.textContent), ['small', 'smart']);
   f.submit('😀'.repeat(4097));
   assert.match(f.find('tts-status').textContent, /1–4096/);
 });

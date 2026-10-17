@@ -14,13 +14,15 @@ from fastapi.responses import Response, StreamingResponse
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
-from susi_brain.compute.config import ComputeSettings
-from susi_brain.compute.main import create_compute_app
-from susi_brain.compute.monitoring import INTERVALS, MAX_BUCKETS, RequestMonitor, RequestMonitoringMiddleware
-from susi_brain.compute.monitoring_api import ACTIVE, HISTOGRAM, LOG
+from src.chat.chat_access import CHAT_COMPLETIONS_PATH, CHAT_LOG_CAPACITY
+from src.config import ComputeSettings
+from src.main import create_compute_app
+from src.monitoring import INTERVALS, MAX_BUCKETS, RequestMonitor, RequestMonitoringMiddleware
+from src.monitoring_api import ACTIVE, CHAT_REQUESTS, HISTOGRAM, LOG
 
 PREFIX = '/api/v1/compute'
 MONITOR = PREFIX + '/monitoring'
+CHAT_LOG = MONITOR + '/chat-requests'
 
 
 @pytest.fixture(autouse=True)
@@ -74,9 +76,10 @@ def test_all_api_outcomes_are_logged_without_sensitive_paths_queries_or_payloads
         assert client.post(PREFIX + '/calibration', content='invalid-json', headers={'Content-Type': 'application/json'}).status_code == 422
         assert client.get(PREFIX + '/not-real/private-segment').status_code == 404
         assert client.get(PREFIX + '/failure').status_code == 500
-        assert client.get(PREFIX + '/ui').status_code == 200
+        assert client.get(root_path + '/').status_code == 200
         records = app.state.request_monitor.log()['requests']
         assert {record['status_code'] for record in records} == {200, 404, 422, 500}
+        assert any(record['path'] == '/' and record['traffic'] == 'interface' for record in records)
         echoed = next(record for record in records if record['request_id'] == 'known-request')
         assert echoed['path'] == PREFIX + '/echo/{document}'
         assert echoed['request_bytes'] == len(b'private-body') and echoed['response_bytes'] == 2
@@ -107,7 +110,7 @@ def test_monitoring_apis_track_their_own_reads_and_match_swagger_schemas():
         assert histogram['totals']['requests'] == 3
         assert client.get(MONITOR + '/histogram?exclude_monitoring=true').json()['totals']['requests'] == 0
         schema = client.get(PREFIX + '/openapi.json').json()
-        for suffix in ('/active', '/requests', '/histogram'):
+        for suffix in ('/active', '/requests', '/histogram', '/chat-requests'):
             operation = schema['paths'][MONITOR + suffix]['get']
             assert 'application/json' in operation['responses']['200']['content']
             assert 'application/problem+json' in operation['responses']['422']['content']
@@ -201,6 +204,68 @@ def test_client_disconnect_during_send_releases_request_activity():
         row = monitor.log()['requests'][0]
         assert row['state'] == 'disconnected' and row['response_bytes'] == 0
         assert 'private-disconnect-text' not in json.dumps(row)
+        assert monitor.chat_requests()['requests'][0]['outcome'] == 'client_closed'
+    asyncio.run(scenario())
+
+
+def test_chat_access_log_detects_disconnect_when_stream_has_not_sent_output():
+    async def scenario():
+        monitor, _ = monitor_for()
+        started = asyncio.Event()
+        messages = asyncio.Queue()
+        await messages.put({'type': 'http.request', 'body': b'{}', 'more_body': False})
+
+        async def app(scope, receive, send):
+            await receive()
+
+            async def chunks():
+                started.set()
+                await asyncio.Event().wait()
+                yield b'unreachable'
+
+            await StreamingResponse(chunks())(scope, receive, send)
+
+        async def send(_):
+            pass
+
+        middleware = RequestMonitoringMiddleware(app, monitor)
+        task = asyncio.create_task(middleware({'type': 'http', 'method': 'POST', 'path': CHAT_COMPLETIONS_PATH,
+            'asgi': {'spec_version': '2.3'}}, messages.get, send))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            assert monitor.chat_requests()['requests'][0]['outcome'] == 'in_progress'
+            await messages.put({'type': 'http.disconnect'})
+            await asyncio.wait_for(task, 2)
+            assert monitor.chat_requests()['requests'][0]['outcome'] == 'client_closed'
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+def test_chat_access_log_keeps_early_disconnect_when_final_send_returns_normally():
+    async def scenario():
+        monitor, _ = monitor_for()
+        disconnected = asyncio.Event()
+
+        async def app(scope, receive, send):
+            await receive()
+            await disconnected.wait()
+            await send({'type': 'http.response.start', 'status': 200})
+            await send({'type': 'http.response.body', 'body': b'ok'})
+
+        async def send(_):
+            pass
+
+        async def input_messages():
+            yield {'type': 'http.request', 'body': b'{}', 'more_body': False}
+            disconnected.set()
+            yield {'type': 'http.disconnect'}
+
+        messages = input_messages()
+        await asyncio.wait_for(RequestMonitoringMiddleware(app, monitor)({'type': 'http', 'method': 'POST',
+            'path': CHAT_COMPLETIONS_PATH}, lambda: anext(messages), send), 2)
+        assert monitor.chat_requests()['requests'][0]['outcome'] == 'client_closed'
     asyncio.run(scenario())
 
 
@@ -305,6 +370,138 @@ def test_selected_proxy_model_is_visible_without_logging_messages_or_keys():
         assert record['model'] == 'Concrete-Model' and record['model_group'] == 'small'
         assert record['endpoint_id'].startswith('ep-')
         assert 'private-' not in json.dumps(record)
+
+
+def test_chat_access_log_tracks_model_ip_server_timings_and_http_failures(tmp_path):
+    clock = Clock()
+
+    class TimedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            clock.advance(.25)
+            yield b'data: {"choices":[{"delta":{"role":"assistant"}}]}\r\n\r\n'
+            clock.advance(.25)
+            yield b'data: {"choices":[{"delta":{"reasoning_content":"private-reasoning"}}]}\n\n'
+            clock.advance(1)
+            yield b'data: {"choices":[{"finish_reason":"stop"}]}\n\n'
+            yield b'data: {"choices":[],"usage":{"prompt_tokens":48,"completion_tokens":10}}\n\ndata: [DONE]\n\n'
+
+    def upstream(request):
+        if request.method == 'GET':
+            clock.advance(.5)
+            return httpx.Response(200, json={'data': [{'id': 'Concrete-Model'}]})
+        body = json.loads(request.content)
+        if body.get('stream'):
+            return httpx.Response(200, stream=TimedStream(), headers={'Content-Type': 'text/event-stream'})
+        clock.advance(1.5)
+        return httpx.Response(200, json={'choices': [], 'usage': {'completion_tokens': 6}})
+
+    settings = ComputeSettings(request_log_directory=tmp_path / 'logs',
+        endpoints=[{'url': 'https://provider.example/prefix/v1', 'api_key': 'provider-private-key'}], small=['concrete-model'])
+    app = create_compute_app(settings, chat_transport=httpx.MockTransport(upstream))
+    app.state.request_monitor.clock = lambda: clock.mono
+    app.state.request_monitor.wall_clock = lambda: clock.wall
+    payload = {'model': 'small', 'messages': [{'role': 'user', 'content': 'caller-private-prompt'}]}
+    path = '/proxy' + CHAT_COMPLETIONS_PATH
+    with TestClient(app, root_path='/proxy', client=('2001:db8::13', 55200)) as client:
+        assert client.post(path, json={**payload, 'stream': True}, headers={
+            'X-Forwarded-For': '192.0.2.22', 'X-Request-ID': 'chat-correlation-1',
+            'User-Agent': 'chat-test/1.0 ' + 'x' * 300}).status_code == 200
+        assert client.post(path, json=payload).status_code == 200
+        assert client.post(path, json={**payload, 'model': 'unconfigured'}).status_code == 400
+        assert client.post(path, content=b'{', headers={'Content-Type': 'application/json'}).status_code == 422
+        assert client.get(path).status_code == 405
+        result = client.get('/proxy' + CHAT_LOG)
+        assert result.headers['cache-control'] == 'no-store'
+        history = result.json()
+        Draft202012Validator(CHAT_REQUESTS).validate(history)
+        assert history['capacity'] == 1000
+        bad_method, invalid, unsupported, regular, stream = history['requests']
+        assert [row['outcome'] for row in history['requests']] == ['http_error'] * 3 + ['ok'] * 2
+        assert [row['status_code'] for row in history['requests']] == [405, 422, 400, 200, 200]
+        assert bad_method['method'] == 'GET' and invalid['requested_model'] is None
+        assert unsupported['requested_model'] == 'unconfigured' and unsupported['target_endpoint'] is None
+        assert all(row['client_ip'] == '2001:db8::13' for row in history['requests'])
+        assert stream['requested_model'] == 'small' and stream['target_model'] == 'Concrete-Model'
+        assert stream['target_endpoint'] == 'https://provider.example/prefix/v1'
+        assert stream['ttft_seconds'] == pytest.approx(1) and stream['tokens_per_second'] == pytest.approx(5)
+        assert regular['ttft_seconds'] is None and regular['tokens_per_second'] == pytest.approx(3)
+        assert stream['started_at'] < regular['started_at']
+        assert stream['mode'] == 'stream' and regular['mode'] == 'json' and invalid['mode'] is None
+        assert stream['id'] < regular['id'] and stream['request_id'] == 'chat-correlation-1'
+        assert stream['user_agent'] == ('chat-test/1.0 ' + 'x' * 300)[:256]
+        assert stream['request_bytes'] == len(httpx.Request('POST', 'http://test', json={**payload, 'stream': True}).content)
+        assert invalid['request_bytes'] == 1 and bad_method['request_bytes'] == 0
+        assert stream['time_to_target_seconds'] == pytest.approx(.5) and invalid['time_to_target_seconds'] is None
+        assert stream['duration_seconds'] == pytest.approx(2)
+        assert (stream['prompt_tokens'], stream['completion_tokens']) == (48, 10)
+        assert regular['prompt_tokens'] is None and regular['completion_tokens'] == 6
+        assert 'private-' not in result.text
+    archive = next(settings.request_log_directory.glob('requests-*.jsonl')).read_text()
+    assert '2001:db8::13' not in archive and 'ttft_seconds' not in archive and 'tokens_per_second' not in archive
+    assert 'chat-test/1.0' not in archive and 'prompt_tokens' not in archive and 'time_to_target_seconds' not in archive
+    with TestClient(create_compute_app(settings)) as client:
+        empty = client.get(CHAT_LOG).json()
+        Draft202012Validator(CHAT_REQUESTS).validate(empty)
+        assert empty['capacity'] == 1000 and empty['requests'] == []
+
+
+@pytest.mark.parametrize(('events', 'transport_error', 'outcome'), [
+    (b'data: {"error":{"message":"private-upstream"}}\n\n', False, 'error'),
+    (b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n', False, 'server_closed'),
+    (b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n', True, 'server_closed'),
+    (b'data: {"choices":[{"finish_reason":"tool_calls"}]}\n\n', False, 'ok'),
+])
+def test_chat_access_log_distinguishes_stream_outcomes(events, transport_error, outcome):
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield events
+            if transport_error:
+                raise httpx.ReadError('private-upstream')
+
+    def upstream(request):
+        if request.method == 'GET':
+            return httpx.Response(200, json={'data': [{'id': 'model'}]})
+        return httpx.Response(200, stream=Stream(), headers={'Content-Type': 'text/event-stream'})
+
+    app = create_compute_app(ComputeSettings(endpoints=['first:11434'], small=['model']),
+                             chat_transport=httpx.MockTransport(upstream))
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.post(CHAT_COMPLETIONS_PATH, json={'model': 'small', 'stream': True, 'messages': [{'role': 'user'}]})
+        entry = client.get(CHAT_LOG).json()['requests'][0]
+    assert entry['outcome'] == outcome and entry['status_code'] == 200
+    assert entry['tokens_per_second'] is None and 'private-upstream' not in json.dumps(entry)
+
+
+def test_chat_access_retention_orders_by_arrival_with_late_and_aborted_requests():
+    monitor, clock = monitor_for(capacity=2)
+    oldest = begin(monitor, CHAT_COMPLETIONS_PATH)
+    for i in range(CHAT_LOG_CAPACITY):
+        clock.advance(1)
+        record = begin(monitor, CHAT_COMPLETIONS_PATH)
+        record['_chat_access'].requested(f'model-{i}')
+        finish(monitor, record, error=asyncio.CancelledError() if i == CHAT_LOG_CAPACITY - 1 else None)
+    finish(monitor, oldest)
+    requests = monitor.chat_requests()['requests']
+    assert len(requests) == CHAT_LOG_CAPACITY
+    assert requests[0]['requested_model'] == 'model-999' and requests[0]['outcome'] == 'aborted'
+    assert requests[-1]['requested_model'] == 'model-0'
+
+
+def test_live_chat_log_samples_elapsed_time_and_body_bytes_then_freezes_on_completion():
+    monitor, clock = monitor_for()
+    record = begin(monitor, CHAT_COMPLETIONS_PATH)
+    record['_scope']['state']['correlation_id'] = 'live-request'
+    monitor.received_body(record, {'type': 'http.request', 'body': b'abc', 'more_body': True})
+    clock.advance(.25)
+    row = monitor.chat_requests()['requests'][0]
+    assert (row['request_id'], row['request_bytes'], row['duration_seconds']) == ('live-request', 3, .25)
+    assert row['outcome'] == 'in_progress' and row['status_code'] is None
+    monitor.received_body(record, {'type': 'http.request', 'body': b'def'})
+    clock.advance(.5)
+    finish(monitor, record)
+    clock.advance(3)
+    row = monitor.chat_requests()['requests'][0]
+    assert (row['outcome'], row['status_code'], row['request_bytes'], row['duration_seconds']) == ('ok', 200, 6, .75)
 
 
 def test_daily_request_log_and_histogram_survive_restart_beyond_the_ram_cache(tmp_path):

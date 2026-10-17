@@ -13,10 +13,10 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.requests import ClientDisconnect
 
-from susi_brain.compute import text_service
-from susi_brain.compute.config import ComputeSettings
-from susi_brain.compute.main import create_compute_app
-from susi_brain.compute.routing import endpoint_id
+from src.chat import text_service
+from src.config import ComputeSettings
+from src.main import create_compute_app
+from src.routing import endpoint_id
 
 CONNECTIONS = '/api/v1/compute/chat/connections'
 
@@ -68,13 +68,14 @@ def test_group_priority_live_availability_and_transparent_forwarding():
     with TestClient(app) as client:
         result = client.post('/v1/chat/completions', json=payload, headers=headers)
         assert result.status_code == 200
-        assert result.json() == {'model': 'SMART-PRIMARY', 'choices': [], 'usage': {'total_tokens': 7}}
+        assert result.json()['model'] == 'smart' and result.json()['choices'] == []
+        assert result.json()['usage'] == {'total_tokens': 7}
         assert result.headers['x-request-id'] == 'proxy-request'
         assert 'set-cookie' not in result.headers and 'x-secret' not in result.headers
         assert posts[-1] == ('second', {**payload, 'model': 'SMART-PRIMARY'})
         models['second'] = []
-        assert client.post('/v1/chat/completions', json=chat('smart'), headers=headers).json()['model'] == 'smart-fallback'
-        assert client.post('/v1/chat/completions', json=chat(), headers=headers).json()['model'] == 'small-model'
+        assert client.post('/v1/chat/completions', json=chat('smart'), headers=headers).json()['model'] == 'smart'
+        assert client.post('/v1/chat/completions', json=chat(), headers=headers).json()['model'] == 'small'
     assert len(gets) == 6
     assert posts[-1][1] == chat('small-model')
 
@@ -158,7 +159,7 @@ def test_backend_error_status_body_and_retry_after_are_preserved():
     with TestClient(app_for(handler)) as client:
         response = client.post('/v1/chat/completions', json=chat(stream=True))
     assert response.status_code == 429
-    assert response.content == b'{"error":{"message":"busy"}}'
+    assert response.json()['error']['code'] == 'upstream_error'
     assert response.headers['retry-after'] == '17'
 
 
@@ -174,8 +175,8 @@ class Chunks(httpx.AsyncByteStream):
         self.closed = True
 
 
-def test_streams_preserve_bytes_and_close_upstream():
-    content = 'data: {"model":"small-model","delta":"Grüße"}\n\n'.encode()
+def test_streams_preserve_content_and_close_upstream():
+    content = 'data: {"model":"small-model","choices":[{"delta":{"content":"Grüße"}}]}\n\n'.encode()
     chunks = Chunks([content[:43], content[43:], b'data: [DONE]\n\n'])
     def handler(request):
         if request.method == 'GET':
@@ -190,20 +191,18 @@ def test_streams_preserve_bytes_and_close_upstream():
     assert response.headers['content-type'] == 'text/event-stream; charset=utf-8'
     assert response.headers['retry-after'] == '2'
     first = json.loads(response.content.split(b'\n', 1)[0][6:])
-    assert first == {'model': 'small-model', 'delta': 'Grüße', 'modelname': 'small-model',
-                     'compute_group': 'small', 'compute_hostname': 'first',
-                     'request_bytes': len(response.request.content)}
+    assert first['model'] == 'small' and first['choices'][0]['delta']['content'] == 'Grüße'
+    assert 'small-model' not in response.text
     assert response.content.endswith(b'data: [DONE]\n\n')
     assert chunks.closed
 
 
 @pytest.mark.parametrize('failure', [None, 'transport', 'limit'])
 def test_middle_lines_and_stream_failures_never_inject_error_frames(monkeypatch, failure):
-    """Raw comments/invalid middle data pass through; transport failures add no JSON."""
+    """Completed frames arrive before EOF and transport failures add no synthetic frame."""
     async def scenario():
         released, received = asyncio.Event(), asyncio.Event()
-        parts = [b': heartbeat\n', b'data: not JSON\r', b'\n: heartbeat\r\n\r\n',
-                 b'event: custom\r\ndata: not JSON\x00\xff\n\n']
+        parts = [b'data: {"choices":[]}\n\n', b'data: {"choices":[]}\n\n']
         class Opaque(Chunks):
             async def __aiter__(self):
                 yield parts[0]
@@ -218,7 +217,7 @@ def test_middle_lines_and_stream_failures_never_inject_error_frames(monkeypatch,
         app = app_for(lambda request: None)
         routing = app.state.calibration.chat.routing
         endpoint, _, connection = routing.select('small', [['small-model'], []])
-        response = text_service.ChatStream(httpx.Response(200, stream=chunks), metadata={}, connection=connection)
+        response = text_service.ChatStream(httpx.Response(200, stream=chunks), alias='small', request_id='chatcmpl-test', connection=connection)
         bodies = []
         async def send(message):
             if message['type'] == 'http.response.body' and message.get('body'):
@@ -229,8 +228,7 @@ def test_middle_lines_and_stream_failures_never_inject_error_frames(monkeypatch,
         task = asyncio.create_task(response({'type': 'http', 'asgi': {'spec_version': '2.4'}}, receive, send))
         try:
             await asyncio.wait_for(received.wait(), 1)
-            # Prelude comments do not wait for the first JSON event or full response.
-            assert bodies == parts[:1] and not task.done()
+            assert len(bodies) == 1 and not task.done()
             assert routing.count(endpoint) == 1 and not chunks.closed
             released.set()
             if failure is None:
@@ -238,7 +236,8 @@ def test_middle_lines_and_stream_failures_never_inject_error_frames(monkeypatch,
             else:
                 with pytest.raises(ValueError if failure == 'limit' else httpx.ReadError):
                     await task
-            assert b''.join(bodies) == b''.join(parts[:1] if failure == 'limit' else parts)
+            assert len(bodies) == (1 if failure == 'limit' else 2)
+            assert all(json.loads(body[6:])['model'] == 'small' for body in bodies)
             assert chunks.closed and routing.snapshot()['active_connections'] == 0
         finally:
             released.set()
@@ -249,12 +248,12 @@ def test_middle_lines_and_stream_failures_never_inject_error_frames(monkeypatch,
 
 def test_client_disconnect_closes_stream_before_next_chunk():
     async def scenario():
-        chunks = Chunks([b'data: first\n\n', b'data: second\n\n'])
+        chunks = Chunks([b'data: {}\n\n', b'data: {}\n\n'])
         app = app_for(lambda request: None)
         routing = app.state.calibration.chat.routing
         endpoint, _, connection = routing.select('small', [['small-model'], []])
         assert routing.count(endpoint) == 1
-        response = text_service.ChatStream(httpx.Response(200, stream=chunks), metadata={}, connection=connection)
+        response = text_service.ChatStream(httpx.Response(200, stream=chunks), alias='small', request_id='chatcmpl-test', connection=connection)
         async def send(message):
             if message['type'] == 'http.response.body':
                 raise OSError('client disconnected')
@@ -293,7 +292,7 @@ def test_endpoint_configuration_rejects_values_other_than_host_port(endpoint):
 def test_list_configuration_json_environment_and_cli_precedence(monkeypatch):
     import sys
     import types
-    from susi_brain.cli import main
+    from src.cli import main
     monkeypatch.setenv('SUSI_COMPUTE_ENDPOINTS', '["LOCALHOST:11434", "[::1]:8080"]')
     monkeypatch.setenv('SUSI_COMPUTE_SMART', '["model-a", "model-b"]')
     monkeypatch.setenv('SUSI_COMPUTE_SMALL', '["model-c"]')
@@ -362,7 +361,7 @@ def test_real_http_servers_route_both_groups_and_pool_stops_cleanly():
             for alias in ('smart', 'small'):
                 response = client.post('/v1/chat/completions', json=chat(alias))
                 assert response.status_code == 200
-                assert response.json()['model'] == alias + '-model'
+                assert response.json()['model'] == alias
         assert proxy.client is None and pool.is_closed
         assert first_calls == [chat('small-model')]
         assert second_calls == [chat('smart-model')]
@@ -416,7 +415,7 @@ def test_authenticated_https_providers_keep_prefixes_and_keys_separate(monkeypat
             if stream:
                 assert response.content == b'data: [DONE]\n\n'
             else:
-                assert response.json()['model'] == 'provider/' + alias + '-model'
+                assert response.json()['model'] == alias
     exported = settings.model_dump_json()
     schema = json.dumps(app.openapi())
     for secret in ('openrouter-test-key', 'other-test-key', 'audio-only-test-key'):
@@ -545,7 +544,7 @@ def test_ranking_and_endpoint_specific_speed_choose_the_model(alias, rankings, s
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_target_header_freezes_the_selected_pair_and_exposes_it_to_browsers(stream):
+def test_selected_pair_stays_private_even_with_forged_upstream_headers(stream):
     def handler(request):
         if request.method == 'GET':
             return inventory(['MÖDEL'])
@@ -563,19 +562,13 @@ def test_target_header_freezes_the_selected_pair_and_exposes_it_to_browsers(stre
     with TestClient(app) as client:
         response = client.post('/v1/chat/completions', json=chat(stream=stream), headers={'Origin': 'https://gui.example'})
     assert response.status_code == 200
-    value = response.headers['x-compute-target']
-    assert value.isascii()
-    assert json.loads(value) == {
-        'endpoint_id': endpoint_id(app.state.calibration.chat.endpoints[1]), 'model': 'MÖDEL',
-        'expected': {'tokens_per_second': 42.5, 'ttft_seconds': .2},
-    }
-    assert 'x-compute-target' in response.headers['access-control-expose-headers'].lower()
-    assert 'x-secret' not in response.headers and 'private' not in value
+    assert 'x-compute-target' not in response.headers and 'x-secret' not in response.headers
+    assert 'MÖDEL' not in response.text
 
 
 @pytest.mark.parametrize('metrics', [None, {'tokens_per_second': float('nan'), 'ttft_seconds': -1},
                                      {'tokens_per_second': True, 'ttft_seconds': float('inf')}])
-def test_target_header_reports_missing_or_invalid_calibration_as_null(metrics):
+def test_operator_calibration_reports_missing_or_invalid_samples_as_null(metrics):
     def handler(request):
         return inventory(['small-model']) if request.method == 'GET' else httpx.Response(429, json={'error': 'busy'})
     app = app_for(handler)
@@ -585,10 +578,11 @@ def test_target_header_reports_missing_or_invalid_calibration_as_null(metrics):
         response = client.post('/v1/chat/completions', json=chat())
         error = client.post('/v1/chat/completions', json=chat('unknown'))
         operation = app.openapi()['paths']['/v1/chat/completions']['post']
-    assert json.loads(response.headers['x-compute-target'])['expected'] == {'tokens_per_second': None, 'ttft_seconds': None}
+    assert app.state.calibration.chat.routing.expected(endpoint, 'small-model') == {'tokens_per_second': None, 'ttft_seconds': None}
+    assert 'x-compute-target' not in response.headers
     assert response.status_code == 429
     assert 'x-compute-target' not in error.headers
-    assert 'X-Compute-Target' in operation['responses']['200']['headers']
+    assert 'X-Compute-Target' not in operation['responses']['200'].get('headers', {})
 
 
 class HeldStream(httpx.AsyncByteStream):
@@ -597,7 +591,7 @@ class HeldStream(httpx.AsyncByteStream):
         self.started = asyncio.Event()
         self.closed = False
     async def __aiter__(self):
-        yield b'data: first\n\n'
+        yield b'data: {}\n\n'
         self.started.set()
         await self.finish.wait()
         yield b'data: [DONE]\n\n'
@@ -618,7 +612,7 @@ def test_concurrent_streams_balance_load_before_ranking_and_speed_and_hold_count
             await headers.wait()
             return httpx.Response(200, stream=stream, headers={'Content-Type': 'text/event-stream'})
         models = [{'name': 'small-model', 'ranking': 100}, {'name': 'fallback-model', 'ranking': 1}]
-        app = app_for(handler, smart=models, small=models)
+        app = app_for(handler, smart=models, small=models, speech=[])
         measurements(app, [('first', 'small-model', 100, .1), ('second', 'fallback-model', 1, 1)])
         async with app.router.lifespan_context(app), httpx.AsyncClient(
                 transport=httpx.ASGITransport(app), base_url='http://compute') as client:
@@ -657,7 +651,7 @@ def test_concurrent_streams_balance_load_before_ranking_and_speed_and_hold_count
     asyncio.run(scenario())
 
 
-def test_running_model_is_reused_and_becomes_replaceable_when_idle():
+def test_category_prefers_idle_models_on_the_same_endpoint_and_reports_live_and_routed_counts():
     async def scenario():
         calls = asyncio.Queue()
         async def handler(request):
@@ -666,19 +660,25 @@ def test_running_model_is_reused_and_becomes_replaceable_when_idle():
             stream = HeldStream()
             calls.put_nowait((json.loads(request.content)['model'], stream))
             return httpx.Response(200, stream=stream, headers={'Content-Type': 'text/event-stream'})
-        app = app_for(handler, endpoints=['first:11434'], small=['shared'],
+        app = app_for(handler, endpoints=['first:11434'], small=['shared'], speech=[],
                       smart=[{'name': 'quality', 'ranking': 100}, {'name': 'shared', 'ranking': 1}])
         async with app.router.lifespan_context(app), httpx.AsyncClient(
                 transport=httpx.ASGITransport(app), base_url='http://compute') as client:
             tasks = []
             try:
-                for alias, expected in [('small', 'shared'), ('smart', 'shared')]:
+                for alias, expected in [('smart', 'quality'), ('smart', 'shared'), ('small', 'shared')]:
                     tasks.append(asyncio.create_task(client.post('/v1/chat/completions', json=chat(alias, stream=True))))
                     model, stream = await asyncio.wait_for(calls.get(), 2)
                     assert model == expected
                     await asyncio.wait_for(stream.started.wait(), 2)
                 active = (await client.get(CONNECTIONS)).json()
-                assert active['endpoints'][0]['models'] == {'shared': 2}
+                assert active['endpoints'][0]['models'] == {'quality': 1, 'shared': 2}
+                overview = '/api/v1/compute/monitoring/models'
+                rows = {row['model']: row for row in (await client.get(overview)).json()['models']}
+                assert (rows['shared']['active_requests'], rows['shared']['routed_requests']) == (2, 2)
+                assert (rows['quality']['active_requests'], rows['quality']['routed_requests']) == (1, 1)
+                assert {c['selector'] for c in rows['shared']['categories']} == {'smart', 'small'}
+                assert rows['shared']['endpoint_active_requests'] == 3
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -688,6 +688,9 @@ def test_running_model_is_reused_and_becomes_replaceable_when_idle():
                 stream.finish.set()
                 await asyncio.wait_for(tasks[-1], 2)
                 assert (await client.get(CONNECTIONS)).json()['active_connections'] == 0
+                rows = (await client.get(overview)).json()['models']
+                assert all(row['active_requests'] == row['endpoint_active_requests'] == 0 for row in rows)
+                assert {row['model']: row['routed_requests'] for row in rows} == {'quality': 2, 'shared': 2}
             finally:
                 for task in tasks:
                     task.cancel()
@@ -732,7 +735,7 @@ def test_failed_upstream_responses_release_reservations(monkeypatch, failure):
         if failure == 'size':
             return httpx.Response(200, content=b'too large')
         cls = CloseError if failure == 'close' else Chunks
-        return httpx.Response(200, stream=cls([b'data: first\n\n'], fail=failure == 'stream'),
+        return httpx.Response(200, stream=cls([b'data: {}\n\n'], fail=failure == 'stream'),
                               headers={'Content-Type': 'text/event-stream'})
     app = app_for(handler)
     if failure == 'size':
@@ -746,7 +749,7 @@ def test_failed_upstream_responses_release_reservations(monkeypatch, failure):
             rows = client.get('/api/v1/compute/monitoring/requests', params={'path': '/v1/chat/completions'}).json()['requests']
             assert rows[0]['state'] == 'failed'
             assert rows[0]['status_code'] == 200
-            assert rows[0]['response_bytes'] == len(b'data: first\n\n')
+            assert rows[0]['response_bytes'] > len(b'data: {}\n\n')  # Includes the public completion envelope.
 
 
 def test_connection_read_is_inert_safe_and_matches_its_openapi_schema():
@@ -788,5 +791,5 @@ def test_real_authenticated_http_discovery_and_chat_preserve_api_prefix():
         with TestClient(create_compute_app(settings)) as client:
             response = client.post('/v1/chat/completions', json=chat('smart'))
         assert response.status_code == 200
-        assert response.json()['model'] == 'provider/smart-model'
+        assert response.json()['model'] == 'smart'
         assert calls == [chat('provider/smart-model')]

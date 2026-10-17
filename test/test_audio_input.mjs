@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 
-const source = await readFile(new URL('../src/susi_brain/shared/web/static/audio.js', import.meta.url));
+const source = await readFile(new URL('../docs/audio.js', import.meta.url));
 const {MicrophoneCapture, MAX_AUDIO_BYTES, audioFileError, recordingName, mountSpeech} = await import('data:text/javascript;base64,' + source.toString('base64'));
 const flush = () => new Promise(resolve => queueMicrotask(resolve));
 
@@ -147,6 +147,7 @@ function speechFixture(t, fetch) {
       nodes.push(this);
     }
     append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
     setAttribute(name, value) { this.attributes[name] = value; }
   }
   const descriptors = ['document', 'window'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
@@ -178,7 +179,7 @@ test('dropping audio immediately posts multipart to the prefixed API and renders
   const f = speechFixture(t, async (url, options) => {
     calls++;
     assert.equal(url, '/proxy/v1/audio/transcriptions');
-    assert.equal(options.body.get('model'), 'tiny');
+    assert.equal(options.body.get('model'), 'small');
     assert.equal(options.body.get('file').name, 'Grüße.webm');
     assert.equal(options.body.get('file').type, 'audio/webm');
     assert.equal(await options.body.get('file').text(), 'encoded-audio');

@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 
-const source = await readFile(new URL('../src/susi_brain/shared/web/static/chat.js', import.meta.url));
+const source = await readFile(new URL('../docs/chat.js', import.meta.url));
 const {ChatEvents, chatMetrics, chatPayload} = await import('data:text/javascript;base64,' + source.toString('base64'));
 const bytes = new TextEncoder();
 const frame = value => 'data: ' + JSON.stringify(value) + '\n\n';
@@ -82,8 +82,8 @@ test('incomplete or aborted output retains TTFT but never reports completed thro
   });
 });
 
-test('first and terminal triton metadata identify the target without changing text, thinking or usage', () => {
-  const metadata = {modelname: 'Mödel', compute_group: 'small', compute_hostname: 'llm.example', request_bytes: 321};
+test('public model metadata preserves text, thinking and usage', () => {
+  const metadata = {model: 'small'};
   let content = '', reasoning = '';
   const events = new ChatEvents((text, thought) => { content += text; reasoning += thought; }, () => 250);
   const input = frame({...delta('', {role: 'assistant'}), ...metadata})
@@ -93,13 +93,12 @@ test('first and terminal triton metadata identify the target without changing te
     + 'data: [DONE]\n\n';
   for (const byte of bytes.encode(input)) events.push(new Uint8Array([byte]));
   assert.equal(content, 'Grüße'); assert.equal(reasoning, 'thinking');
-  assert.deepEqual(events.routing, metadata);
+  assert.equal(events.model, 'small');
   assert.equal(chatMetrics(events, 0, 2000, true).tokens_per_second, 6);
 });
 
 test('missing or invalid boundary metadata leaves older streams compatible', () => {
   const events = new ChatEvents(() => {});
   events.push(bytes.encode(frame({...delta('answer'), model: 'older-model', request_bytes: -1}) + frame(finish('length'))));
-  assert.equal(events.routing, null);
   assert.equal(events.model, 'older-model'); assert.equal(events.complete, true);
 });

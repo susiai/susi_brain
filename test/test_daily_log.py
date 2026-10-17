@@ -11,7 +11,7 @@ from threading import Event
 
 import pytest
 
-from susi_brain.shared.observability.daily_log import BufferedDailyLog, MAX_LINE_BYTES
+from src.shared.observability.daily_log import BufferedDailyLog, MAX_LINE_BYTES
 
 
 class Clock:
@@ -221,10 +221,10 @@ def test_invalid_entries_do_not_consume_ids_or_replace_prior_logs(tmp_path):
 
 
 def test_normal_interpreter_exit_drains_a_log_used_without_a_context_manager(tmp_path):
-    source = str(Path(__file__).resolve().parents[1] / 'src')
+    source = str(Path(__file__).resolve().parents[1])
     code = '''import sys
 sys.path.insert(0, sys.argv[1])
-from susi_brain.shared.observability.daily_log import BufferedDailyLog
+from src.shared.observability.daily_log import BufferedDailyLog
 log = BufferedDailyLog(sys.argv[2])
 log.log('saved on normal exit')
 '''
