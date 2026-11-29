@@ -1,0 +1,649 @@
+/* Shared styles adapted from SUSI Builder (MIT). See SUSI-Builder-MIT.txt. */
+@font-face {
+	font-family: Geist;
+	src: url("../fonts/geist-latin.woff2") format("woff2");
+	font-style: normal;
+	font-weight: 400 800;
+	font-display: swap;
+}
+
+@font-face {
+	font-family: "Barlow Condensed";
+	src: url("../fonts/barlow-condensed-800.woff2") format("woff2");
+	font-style: normal;
+	font-weight: 800;
+	font-display: swap;
+}
+
+:root {
+	color-scheme: dark;
+	--color-background: #080a12;
+	--color-background-box: #0e1320;
+	--color-surface-raised: #151d2c;
+	--color-surface-inset: #0b0f1a;
+	--color-foreground: #f1f4ff;
+	--color-text: #dce3f0;
+	--color-muted: #a5b2cc;
+	--color-link: var(--color-primary);
+
+	--color-primary: #dafc3d;
+	--color-signal: #91abff;
+	--color-accent-detail: #ff85bd;
+	--color-highlight: #efffa1;
+	--color-border: #35435d;
+	--color-line: #26324a;
+	--color-accent-soft: #21291c;
+
+	--font-body: Geist, system-ui, sans-serif;
+	--font-display: "Barlow Condensed", "Arial Narrow", Impact, Geist, system-ui, sans-serif;
+	--font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+	--page-width: 86rem;
+	--page-gutter: clamp(1rem, 3vw, 3rem);
+	--page-heading-size: clamp(2.5rem, 5vw, 3.75rem);
+	--page-heading-inset: clamp(0.75rem, 2.8vh, 1.75rem);
+	--page-heading-gap: clamp(0.55rem, 1.5vh, 1rem);
+	--panel-padding: clamp(0.875rem, 2.2vw, 1.75rem);
+	--field-height: 1.5rem;
+	--field-font: 400 0.875rem/1.25 var(--font-body);
+	--field-padding-block: 0.125rem;
+	--field-padding-inline: 0.375rem;
+	--field-padding: var(--field-padding-block) var(--field-padding-inline);
+	--nav-height: 4rem;
+	--radius: 0.18rem;
+	--cut-corners: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+}
+
+@media (pointer: coarse) {
+	:root { --field-height: 2.25rem; }
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+html {
+	background: var(--color-background);
+	scrollbar-color: #42516e var(--color-background);
+	scrollbar-gutter: stable;
+	scroll-padding-top: calc(var(--nav-height) + 1rem);
+	text-size-adjust: 100%;
+}
+
+body {
+	margin: 0;
+	min-height: 100vh;
+	background: radial-gradient(ellipse 65rem 25rem at 70% 4rem, #101934, transparent), var(--color-background);
+	color: var(--color-foreground);
+	font-family: var(--font-body);
+	line-height: 1.6;
+}
+
+::selection {
+	background: var(--color-primary);
+	color: var(--color-background);
+}
+
+:focus-visible {
+	outline: 2px solid var(--color-primary);
+	outline-offset: 3px;
+}
+
+a {
+	color: var(--color-link);
+	text-decoration-thickness: 1px;
+	text-underline-offset: 0.2em;
+}
+
+a:hover {
+	color: var(--color-highlight);
+}
+
+#site-nav {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: clamp(0.75rem, 2vw, 1.75rem);
+	height: var(--nav-height);
+	padding-inline: max(var(--page-gutter), (100% - var(--page-width)) / 2);
+	border-bottom: 1px solid var(--color-border);
+	background: linear-gradient(180deg, var(--color-background-box), #090d17);
+}
+
+#site-brand {
+	position: relative;
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	gap: 0.6rem;
+	color: var(--color-foreground);
+	font: 750 1rem/1 var(--font-body);
+	letter-spacing: 0.045em;
+	text-decoration: none;
+}
+
+#site-brand::before {
+	content: "";
+	width: 3.9rem;
+	height: 1.95rem;
+	background: var(--color-primary);
+	clip-path: var(--cut-corners);
+}
+
+#site-brand::after {
+	position: absolute;
+	inset-inline-start: 0;
+	top: 50%;
+	width: 3.9rem;
+	height: 1.95rem;
+	translate: 0 -50%;
+	background: url("../img/susi26_black_small.png") center / 3.25rem auto no-repeat;
+	content: "";
+}
+
+#site-nav > ul {
+	display: flex;
+	align-items: stretch;
+	min-width: 0;
+	min-height: 0;
+	gap: 0.1rem;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+#site-nav li {
+	margin: 0;
+}
+
+#site-nav li a,
+#site-nav .nav-group > summary {
+	position: relative;
+	display: grid;
+	place-items: center;
+	min-height: 2.4rem;
+	padding-inline: clamp(0.45rem, 0.65vw, 0.7rem);
+	border-radius: 0.35rem;
+	color: var(--color-muted);
+	font: 550 0.84rem var(--font-body);
+	white-space: nowrap;
+	text-decoration: none;
+}
+
+#site-nav li a:hover {
+	background: var(--color-surface-raised);
+	color: var(--color-foreground);
+}
+
+#site-nav :is(a, summary):focus-visible {
+	outline-offset: -3px;
+}
+
+#site-nav .nav-group {
+	position: relative;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	background: transparent;
+}
+
+#site-nav .nav-group > summary {
+	display: flex;
+	align-items: center;
+	gap: 0.55rem;
+	padding-block: 0;
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	box-shadow: inset 0 -1px var(--color-border);
+	clip-path: var(--cut-corners);
+	font: 600 0.75rem var(--font-mono);
+	letter-spacing: 0.05em;
+	text-transform: uppercase;
+	list-style: none;
+}
+
+#site-nav .nav-group > summary:hover,
+#site-nav .nav-group:is([open], [data-current]) > summary {
+	background: var(--color-accent-soft);
+	color: var(--color-primary);
+	box-shadow: inset 0 -2px var(--color-primary);
+}
+
+#site-nav summary::-webkit-details-marker { display: none; }
+
+#site-nav .nav-group > summary::after {
+	width: 0.45rem;
+	height: 0.45rem;
+	margin-block-start: -0.22rem;
+	border: solid currentColor;
+	border-width: 0 1px 1px 0;
+	transform: rotate(45deg);
+	content: "";
+}
+
+#site-nav .nav-group[open] > summary::after {
+	margin-block-start: 0.22rem;
+	transform: rotate(225deg);
+}
+
+#site-nav .nav-submenu {
+	--menu-cut: polygon(10px 0, 100% 0, 100% calc(100% - 14px), calc(100% - 14px) 100%, 0 100%, 0 10px);
+	position: absolute;
+	z-index: 1;
+	isolation: isolate;
+	inset-block-start: 100%;
+	inset-inline-end: 0;
+	width: max(100%, 13rem);
+	margin: 0;
+	padding: 0.45rem 0.45rem 0.65rem;
+	background:
+		linear-gradient(90deg, var(--color-signal), var(--color-primary) 70%) top right / 100% 2px no-repeat,
+		var(--color-border);
+	clip-path: var(--menu-cut);
+	list-style: none;
+}
+
+#site-nav .nav-submenu::before,
+#site-nav .nav-submenu::after {
+	position: absolute;
+	pointer-events: none;
+	content: "";
+}
+
+#site-nav .nav-submenu::before {
+	z-index: -1;
+	inset: 2px 1px 1px;
+	background: linear-gradient(130deg, var(--color-surface-raised), var(--color-background-box) 68%);
+	clip-path: var(--menu-cut);
+}
+
+#site-nav .nav-submenu::after {
+	inset-block-end: 0.23rem;
+	inset-inline-start: 0.65rem;
+	width: 1.8rem;
+	height: 3px;
+	background: repeating-linear-gradient(125deg, var(--color-primary) 0 1px, transparent 1px 5px);
+	opacity: 0.6;
+}
+
+#site-nav .nav-submenu li + li {
+	border-top: 1px solid var(--color-line);
+}
+
+#site-nav .nav-submenu li > a {
+	display: flex;
+	align-items: center;
+	gap: 0.7rem;
+	min-height: 2.25rem;
+	padding-inline: 0.65rem;
+	border-radius: 0;
+	color: var(--color-text);
+	font-size: 0.875rem;
+}
+
+#site-nav .nav-submenu a::before {
+	width: 0.3rem;
+	height: 0.5rem;
+	border: 1px solid var(--color-signal);
+	transform: skewX(-15deg);
+	content: "";
+}
+
+#site-nav .nav-submenu li > a:is(:hover, :focus-visible, [aria-current="page"]) {
+	background: linear-gradient(90deg, var(--color-accent-soft), var(--color-surface-raised));
+	color: var(--color-primary);
+	box-shadow: inset 2px 0 var(--color-primary);
+}
+
+#site-nav .nav-submenu a:is(:hover, :focus-visible, [aria-current="page"])::before {
+	border-color: currentColor;
+}
+
+#site-nav .nav-submenu a[aria-current="page"]::before {
+	background: currentColor;
+}
+
+#site-page-chooser {
+	display: none;
+	align-items: center;
+	flex: 1;
+	gap: 0.4rem;
+	max-width: 18rem;
+	min-width: 0;
+	margin: 0;
+}
+
+#site-page-chooser :is(select, button) {
+	min-height: var(--field-height);
+	margin: 0;
+	padding-block: var(--field-padding-block);
+	border-radius: 0.35rem;
+	font-size: 0.875rem;
+}
+
+#site-page-select { min-width: 0; }
+#site-page-chooser button { padding-inline: 0.7rem; }
+
+@media (max-width: 53rem) {
+	#site-nav[data-chooser-ready] > ul { display: none; }
+	#site-nav[data-chooser-ready] form { display: flex; }
+}
+
+body > header,
+body > footer,
+#layout {
+	width: min(var(--page-width), 100% - 2 * var(--page-gutter));
+	margin-inline: auto;
+}
+
+body > header {
+	margin-bottom: var(--page-heading-gap);
+	padding-block: var(--page-heading-inset) 0;
+}
+
+footer {
+	padding-block: 1.25rem;
+	border-top: 1px solid var(--color-line);
+	color: var(--color-muted);
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+	margin: 0 0 0.45em;
+	color: var(--color-foreground);
+	font-family: var(--font-display);
+	font-weight: 800;
+	line-height: 1.15;
+	letter-spacing: 0;
+	overflow-wrap: anywhere;
+}
+
+h1 {
+	margin-bottom: 0;
+	font-size: var(--page-heading-size);
+	letter-spacing: -0.036em;
+}
+
+header h1 {
+	line-height: 1;
+	text-transform: uppercase;
+}
+
+h2 {
+	font-size: clamp(1.35rem, 2.4vw, 1.9rem);
+}
+
+h3 {
+	font-size: clamp(1.02rem, 1.7vw, 1.35rem);
+}
+
+h4,
+h5,
+h6 {
+	font-size: 1rem;
+}
+
+p {
+	margin: 0 0 0.85rem;
+	color: var(--color-text);
+}
+
+pre,
+code,
+kbd,
+samp {
+	font-family: var(--font-mono);
+	font-size: 0.88em;
+}
+
+code,
+kbd {
+	padding: 0.12em 0.35em;
+	border: 1px solid var(--color-border);
+	border-radius: 0.25rem;
+	background: var(--color-surface-inset);
+	color: var(--color-highlight);
+	overflow-wrap: anywhere;
+}
+
+pre {
+	margin-block: 1rem;
+	padding: 1rem;
+	overflow: auto;
+	border: 1px solid var(--color-line);
+	border-radius: var(--radius);
+	background: var(--color-surface-inset);
+	color: var(--color-foreground);
+}
+
+pre code {
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: inherit;
+	font-size: inherit;
+}
+
+table {
+	width: 100%;
+	margin: 1rem 0;
+	border-collapse: collapse;
+	font-variant-numeric: tabular-nums;
+}
+
+th,
+td {
+	border-bottom: 1px solid var(--color-line);
+	padding: 0.65rem clamp(0.25rem, 1.1vw, 0.9rem);
+	text-align: left;
+	overflow-wrap: anywhere;
+}
+
+thead th {
+	background: var(--color-surface-raised);
+	color: var(--color-foreground);
+	font: 0.72rem/1.4 var(--font-mono);
+	letter-spacing: 0.06em;
+	text-transform: uppercase;
+}
+
+tbody tr:hover {
+	background: var(--color-surface-raised);
+}
+
+
+form {
+	margin: 1rem 0;
+}
+
+label {
+	display: block;
+	margin-bottom: 0.3rem;
+	font-size: 0.9rem;
+	font-weight: 600;
+}
+
+input,
+select,
+textarea,
+button {
+	font: inherit;
+}
+
+input:not([type="checkbox"], [type="radio"], [type="color"], [type="range"], [type="hidden"]),
+select,
+textarea {
+	width: 100%;
+	min-height: var(--field-height);
+	padding: var(--field-padding);
+	border: 1px solid var(--field-border, var(--color-border));
+	border-radius: var(--radius);
+	background: var(--color-surface-inset);
+	color: var(--color-foreground);
+	font: var(--field-font);
+	box-shadow: none;
+}
+
+:is(input, select, textarea):where(:enabled):hover {
+	--field-border: var(--color-muted);
+}
+
+:is(input, select, textarea):focus {
+	--field-border: var(--color-primary);
+	outline: 1px solid var(--field-border);
+	outline-offset: -1px;
+}
+
+:is(input, select, textarea):is([aria-invalid="true"], :user-invalid, .invalid) {
+	--field-border: var(--color-accent-detail);
+}
+
+input:is([type="checkbox"], [type="radio"], [type="range"]):focus-visible {
+	outline-offset: 1px;
+}
+
+input[type="file"]::file-selector-button {
+	margin-inline-end: var(--field-padding-inline);
+	padding: 0 var(--field-padding-inline);
+	border: 0;
+	border-inline-end: 1px solid var(--color-border);
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
+}
+
+/* Keep a native picker in browsers without customizable selects. */
+select:not([multiple], [size]:not([size="1"])) {
+	appearance: auto;
+	padding-inline-end: 0.125rem;
+	cursor: pointer;
+}
+
+@supports (appearance: base-select) and selector(::picker(select)) {
+	select:not([multiple], [size]:not([size="1"])),
+	::picker(select) {
+		appearance: base-select;
+	}
+
+	select:not([multiple], [size]:not([size="1"])) {
+		display: flex;
+		align-items: center;
+		gap: 0.4rem;
+		padding-inline-end: 0.55rem;
+	}
+
+	select::picker-icon {
+		content: "";
+		flex: none;
+		inline-size: 0.45rem;
+		block-size: 0.45rem;
+		margin-inline-start: auto;
+		border: solid var(--color-muted);
+		border-width: 0 1.5px 1.5px 0;
+		transform: translateY(-0.1rem) rotate(45deg);
+	}
+	select:open::picker-icon { transform: translateY(0.1rem) rotate(225deg); }
+
+	::picker(select) {
+		margin-block: 0.2rem;
+		padding: 0.125rem;
+		min-inline-size: anchor-size(self-inline);
+		max-inline-size: calc(100dvw - 1rem);
+		max-block-size: min(18rem, 60dvh);
+		overflow: auto;
+		overscroll-behavior: contain;
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius);
+		background: var(--color-surface-raised);
+		color: var(--color-foreground);
+		box-shadow: 0 4px 12px #0005;
+		font: 400 0.875rem/1.3 var(--font-body);
+	}
+
+	select:not([multiple], [size]:not([size="1"])) option {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		min-block-size: 1.5rem;
+		padding: 0.15rem 0.45rem;
+		border-radius: 0.125rem;
+		white-space: normal;
+		overflow-wrap: anywhere;
+		cursor: pointer;
+
+		&::checkmark { order: 1; margin-inline-start: auto; color: var(--color-primary); }
+		&:checked { background: var(--color-accent-soft); color: var(--color-primary); }
+		&:enabled:is(:hover, :focus-visible) { background: var(--color-border); color: var(--color-foreground); }
+		&:focus-visible { outline: 1px solid var(--color-signal); outline-offset: -1px; }
+		&:disabled { color: var(--color-muted); cursor: default; }
+		@media (pointer: coarse) { min-block-size: var(--field-height); }
+	}
+}
+
+input,
+progress {
+	accent-color: var(--color-primary);
+}
+
+::placeholder {
+	color: var(--color-muted);
+}
+
+form > :is(input, select, textarea) {
+	margin-bottom: 0.5rem;
+}
+
+textarea {
+	min-height: 6rem;
+	line-height: 1.5;
+	resize: vertical;
+}
+
+button {
+	padding: 0.55rem 0.9rem;
+	border: 1px solid var(--color-primary);
+	border-radius: var(--radius);
+	background: var(--color-primary);
+	color: var(--color-background);
+	font-size: 0.9rem;
+	font-weight: 650;
+	cursor: pointer;
+}
+
+button:hover {
+	border-color: var(--color-highlight);
+	background: var(--color-highlight);
+}
+
+button:disabled {
+	opacity: 0.55;
+	cursor: default;
+}
+
+details {
+	margin: 0.85rem 0;
+	padding: 0.75rem 1rem;
+	border: 1px solid var(--color-border);
+	border-radius: var(--radius);
+	background: var(--color-surface-inset);
+}
+
+summary {
+	cursor: pointer;
+	font-weight: 600;
+}
+
+summary::marker {
+	color: var(--color-primary);
+}
+
+details[open] > :not(summary) {
+	margin-top: 0.65rem;
+}

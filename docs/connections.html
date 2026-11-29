@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Connections · SUSI Brain</title>
+  <link rel="icon" type="image/svg+xml" href="__PREFIX__/ui-assets/favicon.svg">
+  <link rel="stylesheet" href="__PREFIX__/ui.css">
+  <script src="__PREFIX__/ui.js" type="module"></script>
+</head>
+<body id="compute-page" data-owner="compute" data-view="connections" data-prefix="__PREFIX__">
+  <a href="#panel" id="skip-navigation">Skip to workspace</a>
+__NAVIGATION__
+  <header>
+    <h1 id="view-title">Connections</h1>
+    <button id="refresh" type="button">Refresh</button>
+  </header>
+  <main id="layout">
+    <aside id="context-sidebar" aria-label="View options">
+      <details id="context-details" open>
+        <summary id="context-summary">Connection context</summary>
+        <h2 id="context-title">Connection context</h2>
+        <div id="context-panel">
+          <p>Shared reservations for chat, transcription, synthesis and calibration.</p>
+          <p>Counters are local to this process. Idle sockets and model discovery are excluded.</p>
+        </div>
+      </details>
+      <section id="service-summary" aria-label="Service status" hidden>
+        <p id="service-state" data-state="neutral"></p>
+        <p id="endpoint-count"></p>
+      </section>
+    </aside>
+    <article aria-label="Operations view">
+      <div id="panel" tabindex="-1"></div>
+    </article>
+  </main>
+  <footer>
+    <output id="status" role="status" aria-live="polite"></output>
+  </footer>
+  <noscript>This interface requires JavaScript. The API remains available at <a href="__PREFIX__/docs">Swagger</a>.</noscript>
+</body>
+</html>

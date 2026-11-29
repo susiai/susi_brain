@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>SUSI Brain · Self-hosted compute for SUSI Builder</title>
+  <meta name="description" content="Run chat, transcription and speech on your own inference servers. Connect SUSI Builder to one host and choose small or smart.">
+  <link rel="icon" type="image/svg+xml" href="__PREFIX__/ui-assets/favicon.svg">
+  <link rel="stylesheet" href="__PREFIX__/ui.css">
+  <link rel="stylesheet" href="__PREFIX__/ui-assets/css/home.css">
+  <script src="__PREFIX__/ui.js" type="module"></script>
+</head>
+<body id="compute-page" data-owner="compute" data-view="index" data-prefix="__PREFIX__">
+  <a href="#panel" id="skip-navigation">Skip to content</a>
+__NAVIGATION__
+  <main id="panel" tabindex="-1">
+    <header id="hero">
+      <div>
+        <small>Self-hosted compute</small>
+        <h1>SUSI Brain</h1>
+        <p>The inference backend for SUSI Builder. Run it on your own machines and give your workspace one address for chat, transcription and speech.</p>
+        <nav class="hero-actions" aria-label="Get started">
+          <a href="#connect-builder">Connect SUSI Builder</a>
+          <a href="chat-configuration.html">Set up routing</a>
+        </nav>
+      </div>
+      <picture>
+        <source media="(max-width: 43rem)" srcset="__PREFIX__/ui-assets/img/brain-hero-mobile.webp" width="800" height="661">
+        <img src="__PREFIX__/ui-assets/img/brain-hero.webp" width="1903" height="826"
+             alt="A human brain drawn in luminous blue pixel blocks with lime signal highlights."
+             fetchpriority="high" decoding="async">
+      </picture>
+    </header>
+    <section class="home-aliases" aria-labelledby="aliases-title">
+      <div><h2 id="aliases-title">Two model IDs</h2>
+        <p>These IDs select chat groups. For managed speech, either ID uses the models you enable for transcription or synthesis.</p></div>
+      <dl><div><dt>small</dt><dd>Assign lightweight chat models for quick replies.</dd></div>
+        <div><dt>smart</dt><dd>Assign capable models for demanding tasks. Rank preferred providers in each route.</dd></div></dl>
+    </section>
+    <section class="home-services" aria-labelledby="services-title">
+      <h2 id="services-title">Set up your services</h2>
+      <p>Add an inference endpoint. Choose a group for each chat model and turn speech models on where they should serve requests. Brain balances requests using model and server load.</p>
+      <ul>
+        <li><h3>Chat</h3><p>Stream replies from Ollama or an OpenAI-compatible chat server.</p><a href="chat-configuration.html">Configure chat</a></li>
+        <li><h3>Speech to text</h3><p>Transcribe recordings on this machine or route uploads to speech providers.</p><a href="stt-configuration.html">Configure transcription</a></li>
+        <li><h3>Text to speech</h3><p>Read text aloud in Builder over Realtime, or generate a WAV in the playground.</p><a href="tts-configuration.html">Configure synthesis</a></li>
+      </ul>
+      <p class="home-check">After saving, open <a href="model-overview.html">Model Overview</a> to see model assignments and live load.</p>
+    </section>
+    <section id="connect-builder" aria-labelledby="builder-title">
+      <div class="connection-intro">
+        <h2 id="builder-title">Connect SUSI Builder</h2>
+        <p>Open <strong>Models</strong> in Builder and choose the API option for each service you want to use. Enter the address shown here and set <strong>Model ID</strong> to <code>small</code> or <code>smart</code>.</p>
+        <p>Use an HTTPS address reachable from Builder’s browser for a remote installation. A loopback address connects to the browser’s own machine.</p>
+      </div>
+      <dl class="builder-addresses">
+        <div><dt>Chat model <span>API host</span></dt><dd><code data-service-path="">http://127.0.0.1:8042</code></dd></div>
+        <div><dt>Speech to text <span>Endpoint URL</span></dt><dd><code data-service-path="/v1/audio/transcriptions">http://127.0.0.1:8042/v1/audio/transcriptions</code></dd></div>
+        <div><dt>Speech output <span>Realtime endpoint URL</span></dt><dd><code data-service-path="/v1/realtime">http://127.0.0.1:8042/v1/realtime</code></dd></div>
+      </dl>
+      <p class="builder-note">In Chat, use <strong>Check connection</strong> to discover both aliases. For Speech output, choose <strong>Use SUSI Brain</strong> and <strong>Marin</strong>. Leave the key blank for anonymous access. On an Apple Silicon Mac with local Ollama and no speech settings, Brain prepares <code>phonon:de</code> the first time you read text aloud.</p>
+    </section>
+    <details class="home-install">
+      <summary>Run Brain on another machine</summary>
+      <p>From a SUSI Brain checkout with Python 3.12, install the package and start the server. Local transcription also needs FFmpeg.</p>
+      <pre><code>python3.12 -m venv .venv
+.venv/bin/python -m pip install -e .
+./run.sh</code></pre>
+      <p>Open <code>http://127.0.0.1:8042</code> on that machine. Save your service routes under Configuration. Brain writes them to <code>config.json</code> in the checkout.</p>
+    </details>
+  </main>
+</body>
+</html>

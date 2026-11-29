@@ -1,0 +1,45 @@
+  <nav id="site-nav" aria-label="Application sections">
+    <a id="site-brand" href="index.html" aria-label="SUSI Brain home" data-view="index"><span>Brain</span></a>
+    <ul>
+      <li><details class="nav-group" data-navigation-group="services">
+        <summary>Playground</summary>
+        <ul class="nav-submenu">
+          <li><a href="chat.html" data-view="chat">Chat</a></li>
+          <li><a href="speech.html" data-view="speech">Speech to text</a></li>
+          <li><a href="tts.html" data-view="tts">Text to speech</a></li>
+        </ul>
+      </details></li>
+      <li><details class="nav-group" data-navigation-group="monitoring">
+        <summary>Monitor</summary>
+        <ul class="nav-submenu">
+          <li><a href="model-overview.html" data-view="model-overview">Model Overview</a></li>
+          <li><a href="models.html" data-view="models">Chat inventory &amp; calibration</a></li>
+          <li><a href="stt-monitoring.html" data-view="stt-monitoring">Transcription inventory</a></li>
+          <li><a href="tts-monitoring.html" data-view="tts-monitoring">Synthesis inventory</a></li>
+          <li><a href="connections.html" data-view="connections">Active connections</a></li>
+          <li><a href="chat-requests.html" data-view="chat-requests">Chat access log</a></li>
+          <li><a href="monitoring.html" data-view="monitoring">Request history</a></li>
+        </ul>
+      </details></li>
+      <li><details class="nav-group" data-navigation-group="documentation">
+        <summary>Connect &amp; API</summary>
+        <ul class="nav-submenu">
+          <li><a href="index.html#connect-builder">Connect SUSI Builder</a></li>
+          <li><a href="swagger.html" data-view="swagger">API explorer</a></li>
+          <li><a href="__PREFIX__/openapi.json">OpenAPI specification</a></li>
+        </ul>
+      </details></li>
+      <li><details class="nav-group" data-navigation-group="configuration">
+        <summary>Configuration</summary>
+        <ul class="nav-submenu">
+          <li><a href="chat-configuration.html" data-view="chat-configuration">Chat Configuration</a></li>
+          <li><a href="stt-configuration.html" data-view="stt-configuration">Speech-to-text Configuration</a></li>
+          <li><a href="tts-configuration.html" data-view="tts-configuration">Text-to-speech Configuration</a></li>
+        </ul>
+      </details></li>
+    </ul>
+    <form id="site-page-chooser" hidden>
+      <select id="site-page-select" aria-label="Go to page"><option value="index.html">Home</option></select>
+      <button type="submit">Go</button>
+    </form>
+  </nav>

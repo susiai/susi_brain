@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Model Overview · SUSI Brain</title>
+  <link rel="icon" type="image/svg+xml" href="__PREFIX__/ui-assets/favicon.svg">
+  <link rel="stylesheet" href="__PREFIX__/ui.css">
+  <script src="__PREFIX__/ui.js" type="module"></script>
+</head>
+<body id="compute-page" data-owner="compute" data-view="model-overview" data-prefix="__PREFIX__">
+  <a href="#panel" id="skip-navigation">Skip to models</a>
+__NAVIGATION__
+  <header><h1>Model Overview</h1><button id="refresh" type="button">Refresh</button></header>
+  <main id="layout">
+    <article id="panel" tabindex="-1">
+      <section class="balance-summary" aria-labelledby="balance-title">
+        <div class="balance-heading"><h2 id="balance-title">Routing activity</h2>
+          <span id="balance-feed" role="status">Connecting…</span></div>
+        <dl class="balance-stats">
+          <div><dt id="balance-active-label">In-flight calls</dt><dd id="balance-active">—</dd><dd id="balance-calibration" hidden></dd></div>
+          <div><dt>Busy targets</dt><dd id="balance-busy">—</dd></div>
+          <div><dt>Calls since startup</dt><dd id="balance-total">—</dd></div>
+          <div class="balance-latest"><dt>Last call routed to</dt><dd id="balance-latest">—</dd><dd id="balance-last-endpoint"></dd></div>
+        </dl>
+      </section>
+      <div class="overview-services">
+        <section><h2>Chat</h2><p id="overview-chat">Checking endpoints…</p><a href="chat-configuration.html">Configure chat</a></section>
+        <section><h2>Speech to text</h2><p id="overview-stt">Checking endpoints…</p><a href="stt-configuration.html">Configure transcription</a></section>
+        <section><h2>Text to speech</h2><p id="overview-tts">Checking endpoints…</p><a href="tts-configuration.html">Configure synthesis</a></section>
+      </div>
+      <div class="overview-filters">
+        <label>Find model or endpoint<input id="overview-search" type="search" autocomplete="off"></label>
+        <label>Activity<select id="overview-activity">
+          <option value="">All models</option><option value="active">In use now</option><option value="called">Called since startup</option>
+        </select></label>
+        <label>Routing<select id="overview-category"><option value="">All routes</option></select></label>
+        <label>Sort by<select id="overview-order">
+          <option value="active_requests">Active requests</option>
+          <option value="routed_requests">Most calls</option>
+          <option value="last_routed_at">Last called</option>
+          <option value="model">Model name</option>
+        </select></label>
+        <button id="overview-clear" type="button" hidden>Clear filters</button>
+      </div>
+      <p class="overview-summary"><span id="overview-count" aria-live="polite">Reading model inventory and request counts…</span>
+        <time id="overview-updated"></time></p>
+      <div id="overview-table" data-ui="table-scroll" role="region" aria-label="Model inventory and request load" tabindex="0" hidden>
+        <table class="overview-table">
+          <thead><tr><th scope="col">Model / endpoint</th><th scope="col">In use now</th>
+            <th scope="col">Calls routed</th><th scope="col">Traffic share</th><th scope="col">Last called</th>
+            <th scope="col">Service / routing</th><th scope="col">Inventory</th>
+            <th scope="col">TTFT (s)</th><th scope="col">Tokens/s</th></tr></thead>
+          <tbody id="overview-rows"></tbody>
+        </table>
+      </div>
+      <div id="overview-pages" hidden><button id="overview-prev" type="button">Previous</button>
+        <button id="overview-next" type="button">Next</button></div>
+      <p id="overview-note" class="overview-note" hidden>
+        <span id="overview-counter-note">Assign a model to an endpoint to see its request counts here.</span>
+        <span id="overview-calibration-note" hidden>TTFT and tokens/s come from <a href="models.html">chat calibration</a>.</span>
+      </p>
+    </article>
+  </main>
+  <footer><output id="status" role="status" aria-live="polite"></output></footer>
+  <noscript>Enable JavaScript to view model inventory and request counts.</noscript>
+</body>
+</html>

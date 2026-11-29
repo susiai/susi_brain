@@ -1,0 +1,83 @@
+@import url("../ui-assets/css/webstation.css");
+
+/* Give Swagger controls and code samples the same dark palette as Compute. */
+.swagger-ui { color: var(--color-foreground); padding: 1rem 0 3rem; }
+.swagger-ui, .swagger-ui * { font-family: var(--font-body) !important; }
+.swagger-ui .info .title {
+  color: var(--color-foreground);
+  font: 800 var(--page-heading-size)/1 var(--font-display) !important;
+  text-transform: uppercase;
+}
+.swagger-ui a, .swagger-ui .info a, .swagger-ui .opblock .opblock-summary-path,
+.swagger-ui .opblock .opblock-summary-operation-id { color: var(--color-signal); }
+.swagger-ui p, .swagger-ui .info p, .swagger-ui .info li, .swagger-ui label,
+.swagger-ui .opblock .opblock-summary-description, .swagger-ui .parameter__name,
+.swagger-ui .parameter__type, .swagger-ui .response-col_status,
+.swagger-ui .response-col_description, .swagger-ui .response-col_links,
+.swagger-ui .opblock-description-wrapper p, .swagger-ui .opblock-title_normal p,
+.swagger-ui .tab li, .swagger-ui .model-title, .swagger-ui .model,
+.swagger-ui .model-box, .swagger-ui .opblock-tag, .swagger-ui table thead tr th,
+.swagger-ui .responses-inner h4, .swagger-ui .responses-inner h5,
+.swagger-ui .servers-title, .swagger-ui .parameter__in,
+.swagger-ui section.models h4, .swagger-ui .prop-format { color: var(--color-text); }
+.swagger-ui .opblock, .swagger-ui section.models, .swagger-ui .model-container,
+.swagger-ui .btn, .swagger-ui input, .swagger-ui textarea, .swagger-ui select,
+.swagger-ui .scheme-container, .swagger-ui .model-box, .swagger-ui .dialog-ux .modal-ux {
+  border-radius: var(--radius); box-shadow: none;
+}
+.swagger-ui .opblock[class] { background: transparent; border: 1px solid var(--color-border); }
+.swagger-ui .opblock[class] .opblock-summary, .swagger-ui .opblock-tag { border-color: var(--color-border); }
+.swagger-ui .opblock[class] .opblock-summary-method { background: var(--color-surface-raised); color: var(--color-foreground); border-radius: 0; text-shadow: none; }
+.swagger-ui .opblock.opblock-post .opblock-summary-method { color: var(--color-primary); }
+.swagger-ui .opblock.opblock-delete .opblock-summary-method { color: var(--color-accent-detail); }
+.swagger-ui .opblock .opblock-section-header, .swagger-ui .scheme-container,
+.swagger-ui .model-box, .swagger-ui section.models .model-container,
+.swagger-ui .dialog-ux .modal-ux, .swagger-ui .dialog-ux .modal-ux-header { background: var(--color-background-box); border-color: var(--color-border); }
+.swagger-ui .opblock .opblock-section-header h4, .swagger-ui .dialog-ux .modal-ux h3,
+.swagger-ui .dialog-ux .modal-ux label { color: var(--color-highlight); }
+#swagger-ui :is(input:not([type="checkbox"], [type="radio"], [type="color"], [type="range"], [type="hidden"]), select, textarea) {
+  padding: var(--field-padding);
+  border: 1px solid var(--field-border, var(--color-border));
+  border-radius: var(--radius);
+  background: var(--color-surface-inset);
+  color: var(--color-foreground);
+  font: var(--field-font);
+  box-shadow: none;
+}
+#swagger-ui :is(input:not([type="checkbox"], [type="radio"], [type="color"], [type="range"], [type="hidden"]), select) { min-height: var(--field-height); }
+#swagger-ui :is(input, select, textarea):disabled { color: var(--color-muted); }
+.swagger-ui input::placeholder, .swagger-ui textarea::placeholder { color: var(--color-muted); }
+.swagger-ui .btn { color: var(--color-foreground); border: 1px solid var(--color-border); background: transparent; }
+.swagger-ui .btn:hover { background: var(--color-surface-raised); }
+.swagger-ui .btn.execute { background: var(--color-primary); color: var(--color-background); border-color: var(--color-primary); }
+.swagger-ui .btn.authorize { color: var(--color-primary); border-color: var(--color-primary); }
+.swagger-ui .btn.authorize svg { fill: var(--color-primary); }
+.swagger-ui svg { fill: var(--color-foreground); }
+.swagger-ui svg path { fill: var(--color-foreground); }
+.swagger-ui .btn.authorize svg path { fill: var(--color-primary); }
+.swagger-ui .highlight-code, .swagger-ui .highlight-code > .microlight,
+.swagger-ui .microlight, .swagger-ui .curl-command, .swagger-ui .download-contents {
+  color: var(--color-signal); background: var(--color-background) !important; border-radius: 0;
+}
+.swagger-ui .highlight-code code, .swagger-ui .highlight-code span { color: var(--color-signal) !important; background: transparent !important; }
+.swagger-ui .info .title small { background: var(--color-surface-raised); color: var(--color-signal); border-radius: 0; }
+.swagger-ui .info .title small.version-stamp { background: var(--color-surface-raised); color: var(--color-signal); }
+.swagger-ui .info .title small pre { color: inherit; font-size: 12px; }
+.swagger-ui .prop-type { color: var(--color-signal); }
+.swagger-ui .parameter__name.required::after, .swagger-ui .parameter__name.required span { color: var(--color-accent-detail); }
+.swagger-ui section.models { border-color: var(--color-border); }
+.swagger-ui .errors-wrapper { background: var(--color-background-box); border-color: var(--color-accent-detail); color: var(--color-accent-detail); }
+.swagger-ui pre, .swagger-ui code, .swagger-ui .opblock-summary-path {
+  font-family: var(--font-mono) !important;
+}
+
+@media (max-width: 719px) {
+  #site-nav > a:last-child { font-size: .85rem; }
+  .swagger-ui .wrapper { padding: 0 1rem; }
+  .swagger-ui .opblock .opblock-summary { flex-wrap: wrap; gap: .4rem; }
+  .swagger-ui .opblock-summary-path { max-width: 70%; overflow-wrap: anywhere; }
+  .swagger-ui .table-container { overflow: auto; }
+  .swagger-ui .opblock-body, .swagger-ui .responses-wrapper { min-width: 0; max-width: 100%; overflow-x: auto; }
+  .swagger-ui .highlight-code, .swagger-ui pre { min-width: 0; max-width: 100%; overflow-x: auto; }
+  .swagger-ui .info a, .swagger-ui .request-url { overflow-wrap: anywhere; }
+}

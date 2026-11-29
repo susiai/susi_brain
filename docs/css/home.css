@@ -1,0 +1,193 @@
+/* The hero frame and typography follow SUSI Builder. See SUSI-Builder-MIT.txt. */
+[data-view="index"] > main {
+  width: min(var(--page-width), 100% - 2 * var(--page-gutter));
+  margin-inline: auto;
+  padding-block-end: 2.5rem;
+}
+
+#hero {
+  --hero-frame: polygon(0 0, 100% 0, 100% calc(100% - 26px), calc(100% - 26px) 100%, 0 100%);
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  min-height: clamp(24rem, 41vw, 39rem);
+  margin-block: clamp(0.75rem, 1.5vw, 1.5rem) 0;
+  padding: clamp(1.5rem, 4vw, 4rem);
+  overflow: hidden;
+  background: var(--color-border);
+  clip-path: var(--hero-frame);
+}
+
+#hero::before,
+#hero::after {
+  position: absolute;
+  pointer-events: none;
+  content: "";
+}
+
+#hero::before {
+  z-index: -1;
+  inset: 1px;
+  background:
+    linear-gradient(90deg, #080a1280, #080a1230 38%, transparent 62%),
+    linear-gradient(0deg, #080a1228, transparent 45%);
+  clip-path: var(--hero-frame);
+}
+
+#hero::after {
+  inset: clamp(0.55rem, 1.2vw, 1rem);
+  background:
+    linear-gradient(var(--color-primary), var(--color-primary)) top left / 2.4rem 2px,
+    linear-gradient(var(--color-primary), var(--color-primary)) top left / 1px 1.35rem,
+    linear-gradient(#91abffa0, #91abffa0) top right / 1.4rem 1px,
+    linear-gradient(#91abffa0, #91abffa0) top right / 1px 1.4rem,
+    repeating-linear-gradient(125deg, #dafc3d89 0 2px, transparent 2px 7px) bottom left / 3.15rem 0.35rem;
+  background-repeat: no-repeat;
+}
+
+#hero > div {
+  width: min(58%, 42rem);
+  min-width: 0;
+  text-shadow: 0 2px 18px #080a12;
+}
+
+#hero small {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  color: var(--color-primary);
+  font: 600 0.78rem/1.4 var(--font-mono);
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+}
+
+#hero small::before {
+  width: 0.65rem;
+  height: 0.65rem;
+  background: currentColor;
+  clip-path: var(--cut-corners);
+  content: "";
+}
+
+#hero h1 {
+  margin-block: 0.65rem 0;
+  font-size: clamp(2.75rem, 6.9vw, 7rem);
+  font-style: italic;
+  line-height: 0.82;
+  letter-spacing: -0.022em;
+  text-shadow: 0 5px 30px #06081380;
+}
+
+#hero p {
+  max-width: 42ch;
+  margin-block: 1.4rem 0;
+  color: var(--color-text);
+  font-size: clamp(1rem, 1.35vw, 1.125rem);
+}
+
+#hero > picture {
+  position: absolute;
+  z-index: -2;
+  inset: 1px;
+  overflow: hidden;
+  clip-path: var(--hero-frame);
+}
+
+#hero img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: right center;
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .75rem 1.25rem;
+  margin-top: 1.5rem;
+  font-size: .875rem;
+  text-shadow: none;
+}
+
+.hero-actions a:first-child {
+  padding: .65rem 1rem;
+  background: var(--color-primary);
+  color: var(--color-background);
+  font-weight: 700;
+  text-decoration: none;
+  clip-path: var(--cut-corners);
+}
+
+.hero-actions a:first-child:is(:hover, :focus-visible) {
+  background: var(--color-highlight);
+  text-decoration: underline;
+}
+
+#panel > section { margin-block-start: clamp(2.25rem, 5vw, 4.5rem); }
+#panel > section h2 { margin: 0 0 .65rem; font-size: clamp(1.8rem, 3.3vw, 3rem); }
+#panel > section p { max-width: 76ch; margin: 0 0 1rem; line-height: 1.55; }
+.home-aliases, #connect-builder { display: grid; grid-template-columns: 2fr 3fr; gap: 1.25rem 3rem; }
+.home-aliases dl, .builder-addresses { margin: 0; }
+.home-aliases dl, .home-services ul { display: grid; gap: 1.25rem; }
+.home-aliases dl { grid-template-columns: 1fr 1fr; }
+.home-aliases dl > div, .home-services li { border-top: 2px solid var(--color-border); padding-top: 1rem; }
+.home-aliases dt { color: var(--color-primary); font: 600 1.5rem var(--font-mono); }
+.home-aliases dd { margin: .65rem 0 0; }
+.home-services ul { grid-template-columns: repeat(3, 1fr); margin: 1.5rem 0; list-style: none; padding: 0; }
+.home-services li { display: flex; flex-direction: column; align-items: start; }
+.home-services h3 { margin: 0 0 .5rem; font-size: 1.5rem; }
+.home-services li a { margin-top: auto; }
+#connect-builder { scroll-margin-top: 5rem; background: var(--color-surface); border: 1px solid var(--color-border); padding: clamp(1rem,3vw,2.5rem); }
+.builder-addresses > div { padding: .7rem 0; border-top: 1px solid var(--color-border); }
+.builder-addresses dt { font-weight: 650; }
+.builder-addresses dt span { color: var(--color-muted); font-size: .875rem; margin-left: .6rem; }
+.builder-addresses dd { margin: .35rem 0 0; overflow-wrap: anywhere; }
+.builder-addresses code { color: var(--color-primary); user-select: all; }
+#panel .builder-note { grid-column: 1 / -1; margin: 0; max-width: none; }
+.home-install { margin-top: 1.5rem; border-block: 1px solid var(--color-border); padding: 1rem 0; }
+.home-install summary { width: fit-content; cursor: pointer; font-weight: 650; }
+.home-install p { max-width: 76ch; }
+.home-install pre { padding: 1rem; overflow-x: auto; background: var(--color-surface); }
+@media (max-width: 50rem) {
+  .home-aliases, #connect-builder { grid-template-columns: 1fr; }
+}
+
+@media (43rem < width <= 60rem) {
+  #hero { min-height: clamp(19rem, 41vw, 25rem); padding: 3.5vw; }
+  #hero > div { width: 45%; }
+}
+
+@media (max-width: 43rem) {
+  #hero {
+    align-content: start;
+    min-height: 0;
+    padding: 1px;
+  }
+
+  #hero::before { background: #050812; }
+  #hero > div {
+    width: 100%;
+    padding: 1.65rem 1.35rem .5rem;
+  }
+
+  #hero h1 { font-size: clamp(2.5rem, 16vw, 6.5rem); }
+  #hero p { margin-top: .85rem; }
+  .hero-actions { margin-top: 1rem; }
+
+  #hero > picture {
+    position: relative;
+    inset: auto;
+    z-index: 0;
+    aspect-ratio: 800 / 661;
+    margin: 0;
+    mask-image: linear-gradient(to bottom, transparent, black 14%);
+  }
+
+  #hero::after { z-index: 1; }
+  #hero img { object-fit: contain; object-position: center bottom; }
+  .home-services ul { grid-template-columns: 1fr; }
+}
