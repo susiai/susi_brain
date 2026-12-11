@@ -1,7 +1,6 @@
 """Live, read-only provider inventory and Ollama residency for the models dashboard."""
 
 import asyncio
-from collections import Counter
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -11,7 +10,11 @@ from pydantic import AliasChoices, BaseModel, Field
 
 from .shared.http.errors import ServiceError
 from .shared.http.responses import problem_responses
+from .performance import ChatPerformance, MovingAverage
 from .routing import endpoint_id
+from .readiness import ServiceReadiness, chat_readiness, service_state, transcription_readiness
+from .tts.readiness import synthesis_readiness
+from .stt.models import TranscriptionLoadStatus
 
 
 class ResidentModel(BaseModel):
@@ -33,35 +36,49 @@ class EndpointStatus(BaseModel):
 
 
 class FleetStatus(BaseModel):
+    readiness: ServiceReadiness
     checked_at: datetime
     endpoints: list[EndpointStatus]
 
 
-class AudioModelStatus(BaseModel):
-    name: str
-    ranking: float
-    default_voice: str | None
-    advertised: bool | None
-    loaded: bool | None
-    active_requests: int
-
-
-class AudioEndpointStatus(BaseModel):
-    inventory: list[str] | None
-    id: str
-    url: str
-    provider: Literal['openai', 'ollama']
-    status: Literal['online', 'partial', 'unavailable']
-    errors: dict[str, str]
-    version: str | None
-    active_requests: int
-    models: list[AudioModelStatus]
-
-
-class AudioFleetStatus(BaseModel):
+class TranscriptionStatus(TranscriptionLoadStatus):
+    readiness: ServiceReadiness
     checked_at: datetime
-    legacy: bool
-    endpoints: list[AudioEndpointStatus]
+    models: list[str]
+    busy: bool
+    admitted: int = Field(description="Uploads, queued jobs and active transcriptions sharing the service capacity.")
+    capacity: int = Field(description="Maximum admitted requests across both transcription routes.")
+
+
+class SynthesisStatus(BaseModel):
+    readiness: ServiceReadiness
+    checked_at: datetime
+    enabled: bool
+    default_voice: str
+    voices: list[str]
+    default_model: str
+    pocket_enabled: bool
+    piper_models: dict[str, int]
+    chatterbox_enabled: bool
+    chatterbox_loaded: bool
+    chatterbox_language: str
+    chatterbox_voice: str
+    loaded_piper: str | None
+    loaded_language: str | None
+    busy: bool
+
+
+class ProviderPerformance(ChatPerformance):
+    endpoint: str
+    groups: list[str]
+    active_requests: int
+
+
+class PerformanceSnapshot(BaseModel):
+    checked_at: datetime
+    chat: list[ProviderPerformance]
+    stt: dict[str, MovingAverage]
+    tts: dict[str, MovingAverage]
 
 
 class ModelCategory(BaseModel):
@@ -102,7 +119,7 @@ def model_overview(routing):
         return rows[key]
 
     def add(model, endpoints, service, selector):
-        targets = [e for e in endpoints if model.endpoints is None or e.url in model.endpoints]
+        targets = [e for e in endpoints if model.allows_endpoint(e)]
         for endpoint in targets or [None]:
             url = endpoint.url if endpoint else None
             row = row_for(url, model.name)
@@ -117,10 +134,6 @@ def model_overview(routing):
     for group in ('smart', 'small'):
         for model in settings.chat_models(group):
             add(model, routing.endpoints, 'chat', group)
-    for service in ('stt', 'tts'):
-        endpoints = settings.audio_endpoints(service)
-        for model in settings.audio_models(service):
-            add(model, endpoints, service, 'off' if model.endpoints == [] else 'on')
     for (url, _), calls in routing.activity.calls.items():
         row = row_for(url, calls['model'])
         row.routed_requests += calls['count']
@@ -201,14 +214,37 @@ async def probe_endpoint(chat, endpoint):
 
 
 def install_fleet_monitor(app, chat):
+    @app.get('/api/v1/compute/monitoring/performance', operation_id='compute__inference_performance', tags=['Monitoring'])
+    async def performance(response: Response) -> PerformanceSnapshot:
+        """Read process-local measurements from successful provider and speech worker executions.
+        Each metric starts with its first sample and gives each later sample a weight of 10%.
+        Chat throughput uses reported output tokens divided by provider response time. TTFT uses the first
+        streamed output delta. Missing or backpressured timings are omitted from the corresponding average.
+        Groups are configured assignments. Dispatch also checks live model inventories and reservations.
+        STT and TTS report audio seconds per processing second for each configured model. Null means
+        no measurement. Each metric includes its sample count and last update. Reading starts no inference."""
+        routing = chat.routing
+        rows = []
+        for endpoint in routing.endpoints:
+            groups = [group for group in ('small', 'smart')
+                      if any(m.allows_endpoint(endpoint) for m in routing.settings.chat_models(group))]
+            profile = routing.activity.performance.get(endpoint.url) or ChatPerformance()
+            rows.append(ProviderPerformance(endpoint=endpoint.url, groups=groups,
+                                           active_requests=routing.count(endpoint), **profile.model_dump()))
+        settings = app.state.settings
+        response.headers['Cache-Control'] = 'no-store'
+        return PerformanceSnapshot(checked_at=datetime.now(UTC), chat=rows,
+            stt={model: app.state.transcription.performance.get(model, MovingAverage()) for model in settings.stt.root},
+            tts={model: app.state.speech.performance.get(model, MovingAverage())
+                 for model in settings.tts.model_ids() if settings.tts.enabled})
+
     @app.get('/api/v1/compute/monitoring/models', operation_id='compute__model_overview', tags=['Monitoring'])
     async def configured_models(response: Response) -> ModelOverview:
-        """List configured chat, transcription and synthesis models by endpoint, with their routing selectors
-        and rankings. Speech selectors indicate on or off. Unassigned routes have a null endpoint. Categories sharing a model at the same endpoint
+        """List configured chat models by endpoint with their routing selectors
+        and rankings. Unassigned routes have a null endpoint. Categories sharing a model at the same endpoint
         share one row and its counters. Active requests include calibration_requests. Routed requests count client
         assignments, including failed or cancelled calls after selection, since this process started.
-        Counts are local to this worker and survive live configuration edits. Model load, then total endpoint
-        load, determine the routing preference among eligible candidates. Optional chat TTFT (seconds) and
+        Counts are local to this worker and survive live configuration edits. Client assignments require a free endpoint and prefer the fastest eligible provider. Optional chat TTFT (seconds) and
         tokens per second come from calibration. last_routed_at is the latest client assignment time in UTC,
         or null before the first call. other_activity lists additional model/endpoint pairs with a past
         dispatch or a current reservation, including removed routes. Reading this snapshot does not probe providers."""
@@ -229,6 +265,41 @@ def install_fleet_monitor(app, chat):
         return StreamingResponse(model_events(chat), media_type='text/event-stream',
             headers={'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no'})
 
+    async def fleet_status():
+        routing = chat.routing
+        if chat.client is None:
+            raise ServiceError(503, 'not_ready', 'The provider transport has not started.')
+        snapshots = await asyncio.gather(*(probe_endpoint(chat, endpoint) for endpoint in routing.endpoints))
+        return FleetStatus(checked_at=datetime.now(UTC), endpoints=snapshots, readiness=chat_readiness(routing, snapshots))
+
+    @app.get('/api/v1/compute/health/ready/{service}', operation_id='compute__service_readiness', tags=['Monitoring'],
+             responses={**problem_responses(404), 503: {'model': ServiceReadiness, 'description': 'The configured service is not fully ready.'}})
+    async def service_ready(service: Literal['chat', 'stt', 'tts'], response: Response, model: str | None = None) -> ServiceReadiness:
+        """Check model readiness independently of process health. HTTP 200 means all configured selectors
+        (chat) or models (STT and TTS) are ready. Other states return 503 with the same diagnostic report.
+        Use model to check one exact model ID or routing alias independently. Unknown IDs return 404.
+        Chat reads provider metadata. Audio checks inspect local state. No inference or download starts here."""
+        if service == 'chat':
+            report = (await fleet_status()).readiness if chat.client is not None else chat_readiness(chat.routing, [])
+        elif service == 'stt':
+            report = transcription_readiness(app.state.transcription.registry, app.state.settings.stt.root)
+        else:
+            report = synthesis_readiness(app.state.speech)
+        if model is not None:
+            if model in report.selectors:
+                rows = [row for row in report.models if model in row.aliases]
+                status = report.selectors[model]
+            else:
+                rows = [row for row in report.models if row.id == model]
+                if not rows:
+                    raise ServiceError(404, 'model_not_found', 'No model with this ID is configured for this service.')
+                status = service_state(row.status for row in rows)
+            report = report.model_copy(update={'models': rows, 'status': status,
+                                               'selectors': {model: status} if model in report.selectors else {}})
+        response.status_code = 200 if report.status == 'ready' else 503
+        response.headers['Cache-Control'] = 'no-store'
+        return report
+
     @app.get('/api/v1/compute/monitoring/endpoints', operation_id='compute__endpoint_status',
              tags=['Monitoring'], responses=problem_responses(503))
     async def endpoints(response: Response) -> FleetStatus:
@@ -236,48 +307,25 @@ def install_fleet_monitor(app, chat):
         inventory as chat routing. Ollama also reports resident models, RAM/VRAM allocation, expiry and
         server version from /api/ps and /api/version. Null means unavailable or unsupported.
         Each metadata read uses the configured discovery deadline and 1 MiB limit. No inference is started."""
-        if chat.client is None:
-            raise ServiceError(503, 'not_ready', 'The provider transport has not started.')
-        snapshots = await asyncio.gather(*(probe_endpoint(chat, endpoint) for endpoint in chat.endpoints))
         response.headers['Cache-Control'] = 'no-store'
-        return FleetStatus(checked_at=datetime.now(UTC), endpoints=snapshots)
+        return await fleet_status()
 
-    def register_audio(service):
-        @app.get('/api/v1/compute/monitoring/' + service, operation_id='compute__' + service + '_status',
-                 tags=['Monitoring'], responses=problem_responses(503))
-        async def audio_status(response: Response) -> AudioFleetStatus:
-            """Probe only this service's endpoints. Return all advertised model IDs and show enabled routes with their
-            ranking, Ollama residency and active service reservations per endpoint and
-            provider model. Unknown metadata is null. Monitoring starts no transcription or synthesis."""
-            if chat.client is None:
-                raise ServiceError(503, 'not_ready', 'The provider transport has not started.')
-            settings, routing = chat.settings, chat.routing
-            legacy = getattr(settings, service) is None
-            models = settings.audio_models(service)
+    @app.get('/api/v1/compute/monitoring/stt', operation_id='compute__stt_status', tags=['Monitoring'])
+    async def transcription_status(response: Response) -> TranscriptionStatus:
+        """Read configured and resident transcription models, load failures and worker activity."""
+        service = app.state.transcription
+        registry = service.registry
+        response.headers['Cache-Control'] = 'no-store'
+        return TranscriptionStatus(checked_at=datetime.now(UTC), models=app.state.settings.stt.root,
+                             readiness=transcription_readiness(registry, app.state.settings.stt.root), **registry.status(), busy=service.lock.locked(),
+                             admitted=service.admitted, capacity=1 + service.settings.transcription_max_waiting)
 
-            async def status(endpoint):
-                if legacy and service == 'tts':
-                    endpoint = endpoint.model_copy(update={'provider': 'ollama'})
-                live = await probe_endpoint(chat, endpoint)
-                key = endpoint.model_key
-                advertised = {key(name) for name in live.inventory or ()}
-                loaded = {key(row.name) for row in live.resident or ()}
-                active = routing.audio_active[service].get(endpoint.url, {})
-                counts = Counter()
-                for entry in active.values():
-                    counts[key(entry['model'])] += entry['count']
-                rows = [AudioModelStatus(name=model.name, ranking=model.ranking,
-                        default_voice=getattr(model, 'voice', None),
-                        advertised=key(model.name) in advertised if live.inventory is not None else None,
-                        loaded=key(model.name) in loaded if live.resident is not None else None,
-                        active_requests=counts.get(key(model.name), 0))
-                        for model in models if model.endpoints is None or endpoint.url in model.endpoints]
-                return AudioEndpointStatus(**live.model_dump(exclude={'resident'}),
-                                           models=rows, active_requests=sum(counts.values()))
-
-            rows = await asyncio.gather(*(status(endpoint) for endpoint in settings.audio_endpoints(service)))
-            response.headers['Cache-Control'] = 'no-store'
-            return AudioFleetStatus(checked_at=datetime.now(UTC), legacy=legacy, endpoints=rows)
-
-    register_audio('stt')
-    register_audio('tts')
+    @app.get('/api/v1/compute/monitoring/tts', operation_id='compute__tts_status', tags=['Monitoring'])
+    async def synthesis_status(response: Response) -> SynthesisStatus:
+        """Read local synthesis configuration, resident synthesis models and worker activity."""
+        config = app.state.settings.tts
+        speech = app.state.speech
+        response.headers['Cache-Control'] = 'no-store'
+        return SynthesisStatus(readiness=synthesis_readiness(speech), checked_at=datetime.now(UTC), **config.model_dump(), loaded_language=speech.pocket_worker.resident,
+                               loaded_piper=speech.piper_worker.resident, chatterbox_loaded=speech.chatterbox_worker.resident is not None,
+                               busy=any(worker.lock.locked() for worker in (speech.pocket_worker, speech.piper_worker, speech.chatterbox_worker)))

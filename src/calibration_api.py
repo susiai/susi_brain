@@ -83,11 +83,17 @@ RESULT = {200: {'description': 'Process-local calibration snapshot', 'content': 
 def install_calibration_routes(app, calibration):
     @app.get(PREFIX, operation_id='compute__calibration_results', responses=RESULT)
     async def results():
-        """Read progress and endpoint/model capability/latency snapshots without triggering work. model_groups exposes smart/small names and rankings; speech_models lists explicitly configured speech names/default voices even before calibration. Each record has task chat or speech. Speech records expose Ollama voices and the proxy's WAV format/sample rate in speech, the measured voice, capability speech, and availability/speech/speed checks; chat-only capabilities remain null. These audio probes validate nonempty aligned 24 kHz mono 16-bit PCM WAV, not pronunciation, intelligibility or language quality. Speech metrics use ttfa_seconds from before the POST until the first complete PCM frame (WAV header alone does not count), audio_duration_seconds from actual PCM length, and real_time_factor=full request duration/audio duration; lower is faster. Timing includes transport/server load and only applies to the measured voice. Results are process-local, replaced by each run and cleared on restart. Credentials, prompts and generated audio/text are omitted. Null capabilities mean untested, skipped or inconclusive; false means a fixed probe did not demonstrate support. Chat forms validates three mood classifications; vision reads 42; thinking detects exposed reasoning. Chat TTFT starts before the speed POST and ends at the first nonempty content/reasoning delta. tokens_per_second=reported completion_tokens/full stream duration including TTFT. generation_tokens_per_second=(completion_tokens-1)/(last-output-time-first-output-time), null for unknown counts, one output event or hidden reasoning. Transport chunks are never token counts. run completed means probes finished; inspect individual checks for failures."""
+        """Read the current run and per-endpoint results. Checks report availability, capabilities, timing and errors.
+        Chat throughput includes time to first token. Speech speed is the request duration divided by the duration
+        of the returned audio for the measured voice. A completed run can include failed checks. Results are
+        process-local and are replaced on the next run."""
         return JSONResponse(calibration.snapshot(), headers={'Cache-Control': 'no-store'})
 
     @app.post(PREFIX, status_code=202, operation_id='compute__start_calibration',
-              responses={202: {'description': 'Calibration accepted; poll Location', 'content': {'application/json': {'schema': SNAPSHOT}}},
+              responses={202: {'description': 'Calibration accepted; poll Location',
+                               'headers': {'Location': {'description': 'URL to poll for the run snapshot.',
+                                                       'schema': {'type': 'string', 'format': 'uri-reference'}}},
+                               'content': {'application/json': {'schema': SNAPSHOT}}},
                          **problem_responses(409, 422, 503)},
               openapi_extra={'requestBody': {'required': False, 'content': {'application/json': {'schema': {
                   'type': 'object', 'additionalProperties': False, 'properties': {
@@ -98,7 +104,10 @@ def install_calibration_routes(app, calibration):
                                  'items': {'type': 'string', 'minLength': 1, 'maxLength': 256}},
                   }}, 'example': {'scope': 'configured'}}}}})
     async def start(request: Request, body: dict | None = Body(default=None)):
-        """Explicitly start one background calibration. Default scope is the union of configured smart/small/speech models on every selected endpoint; all probes advertised models instead. Speech configuration recognizes Ollama's omitted :latest tag. In all scope, /api/show detects additional speech models; non-speech models and servers without Ollama metadata retain chat probes. Optional concrete model and configured endpoint-ID filters bound the run. Configured filters must name smart/small/speech entries. Speech availability checks metadata/voice, then one fixed short WAV synthesis demonstrates speech; only a successful functional audio probe permits the separate longer speed sample. Chat availability/forms/vision/thinking probes retain their existing behavior. ALL model function tests finish before ANY speed sample. Chat speed uses 256 output tokens; audio probes use at most 1 MiB and a 60-second default per-check deadline, including metadata. Each check shares the same connection counters as Chat/TTS and releases on cancellation/failure; inventories and ordinary metadata discovery do not reserve. No arbitrary URL/prompt, automatic startup run, retries, model download or persistence. Starting replaces previous results. Authenticated HTTP pool, TLS and bounded discovery are shared with chat. calibration_max_pairs defaults to 1024; excess discovery fails before inference. Calls can incur configured provider charges. Concurrent run 409; inactive transport 503; invalid filters/empty selection 422. 202 is admission only; poll checks for results."""
+        """Run capability checks followed by speed measurements on the selected endpoints and models.
+        Configured scope uses assigned chat models and eligible Ollama synthesis routes. All scope uses provider
+        inventory. Calibration sends real inference requests and may incur provider charges. Poll the returned
+        Location for progress and per-check outcomes. A running calibration blocks a second start with HTTP 409."""
         snapshot = calibration.start(body)
         return JSONResponse(snapshot, status_code=202, headers={
             'Location': request.scope.get('root_path', '') + PREFIX, 'Cache-Control': 'no-store'})

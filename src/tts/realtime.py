@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import json
 import secrets
 import time
 from dataclasses import dataclass
@@ -10,7 +9,6 @@ from hmac import compare_digest
 from typing import Literal
 from uuid import uuid4
 
-import httpx
 from fastapi import Depends, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,9 +18,8 @@ from ..shared.http.errors import ServiceError
 from ..shared.http.responses import problem_responses
 from ..shared.observability.correlation import correlation_scope
 
-from ..config import ModelAlias
-from .speech_service import WaveStream
-from .wav import UNKNOWN_SIZE
+from .catalogue import MAX_INPUT_CHARACTERS
+from .models import DEFAULT_REALTIME_VOICE, ChatterboxLanguage, SpeechModelID
 
 REALTIME = '/v1/realtime'
 CLIENT_SECRETS = REALTIME + '/client_secrets'
@@ -52,7 +49,8 @@ class AudioInput(RealtimeParameters):
 
 class AudioOutput(RealtimeParameters):
     format: PCMFormat = Field(default_factory=PCMFormat)
-    voice: str = Field(default='marin', min_length=1, max_length=256)
+    language: ChatterboxLanguage | None = Field(default=None, description='Chatterbox output language. Omit for the saved default.')
+    voice: str = Field(default=DEFAULT_REALTIME_VOICE, min_length=1, max_length=256)
 
 
 class Audio(RealtimeParameters):
@@ -62,7 +60,7 @@ class Audio(RealtimeParameters):
 
 class Session(RealtimeParameters):
     type: Literal['realtime'] = 'realtime'
-    model: ModelAlias
+    model: SpeechModelID
     output_modalities: tuple[Literal['audio']] = ('audio',)
     tools: list = Field(default_factory=list, max_length=0)
     audio: Audio = Field(default_factory=Audio)
@@ -81,7 +79,7 @@ class ClientSecretResponse(BaseModel):
 
 class NarrationText(RealtimeParameters):
     type: Literal['input_text']
-    text: str = Field(min_length=1, max_length=4096)
+    text: str = Field(min_length=1, max_length=MAX_INPUT_CHARACTERS)
 
 
 class NarrationMessage(RealtimeParameters):
@@ -105,6 +103,7 @@ class ResponseCreate(RealtimeParameters):
 @dataclass(frozen=True)
 class SessionGrant:
     session: Session
+    model_id: str
     origin: str | None
     deadline: float
 
@@ -113,16 +112,14 @@ class RealtimeSpeech:
     def __init__(self, speech):
         self.speech = speech
         self.grants: dict[str, SessionGrant] = {}
+        self.open_sessions = 0
 
     def issue(self, body: ClientSecretRequest, request: Request, authorization: str | None) -> ClientSecretResponse:
         key = self.speech.settings.susi_api_key.get_secret_value()
         if key and not compare_digest((authorization or '').encode(), ('Bearer ' + key).encode()):
             raise ServiceError(401, 'invalid_api_key', 'Provide the configured SUSI API key.')
-        if not self.speech.settings.active_audio_models('tts'):
-            raise ServiceError(503, 'speech_unavailable', 'No synthesis model is enabled.')
-        if not body.session.audio.output.voice.strip() or any(
-                ord(char) < 32 or ord(char) == 127 for char in body.session.audio.output.voice):
-            raise ServiceError(400, 'invalid_voice', 'Provide a valid speech voice.')
+        route = self.speech.route(body.session.model)
+        route.resolve(body.session.audio.output.voice, body.session.audio.output.language)
 
         now = time.monotonic()
         for token, grant in list(self.grants.items()):
@@ -132,7 +129,7 @@ class RealtimeSpeech:
             raise ServiceError(429, 'session_limit', 'Too many pending speech sessions. Try again shortly.')
         token = secrets.token_urlsafe(32)
         seconds = body.expires_after.seconds
-        self.grants[token] = SessionGrant(body.session, request.headers.get('origin'), now + seconds)
+        self.grants[token] = SessionGrant(body.session, route.id, request.headers.get('origin'), now + seconds)
         return ClientSecretResponse(value=token, expires_at=int(time.time()) + seconds, session=body.session)
 
     async def connect(self, socket: WebSocket):
@@ -149,11 +146,11 @@ class RealtimeSpeech:
             return
         del self.grants[token]
         await socket.accept(subprotocol='realtime')
-
+        self.open_sessions += 1
         try:
             try:
                 with correlation_scope(str(uuid4())):
-                    await self.narrate(socket, grant.session)
+                    await self.narrate(socket, grant)
             except (ValueError, RecursionError):
                 await self.error(socket, 'invalid_event', 'Send one response.create event with user text.')
             except TimeoutError:
@@ -161,8 +158,11 @@ class RealtimeSpeech:
             await socket.close()
         except (WebSocketDisconnect, OSError):
             return
+        finally:
+            self.open_sessions -= 1
 
-    async def narrate(self, socket, session):
+    async def narrate(self, socket, grant):
+        session = grant.session
         await socket.send_json({'type': 'session.created', 'session': {
             'id': 'sess_' + uuid4().hex, **session.model_dump(mode='json'),
         }})
@@ -179,7 +179,7 @@ class RealtimeSpeech:
             raise ValueError('Narration requires text.')
 
         # Cancel upstream discovery or streaming when the browser closes its socket.
-        generation = asyncio.create_task(self.stream(socket, session, text))
+        generation = asyncio.create_task(self.stream(socket, grant, text))
         received = asyncio.create_task(socket.receive())
         try:
             done, _ = await asyncio.wait((generation, received), return_when=asyncio.FIRST_COMPLETED)
@@ -195,49 +195,22 @@ class RealtimeSpeech:
                     task.cancel()
             await asyncio.gather(generation, received, return_exceptions=True)
 
-    async def stream(self, socket, session, text):
+    async def stream(self, socket, grant, text):
+        output = grant.session.audio.output
         response_id = 'resp_' + uuid4().hex
         event = {'response_id': response_id, 'item_id': 'item_' + uuid4().hex, 'output_index': 0, 'content_index': 0}
         try:
-            timeout = self.speech.settings.speech_timeout_seconds
-            automatic = self.speech.settings.automatic_local_speech
-            # Local preparation and opening the WAV stream have their own bounded deadlines.
-            async with asyncio.timeout(None if automatic else timeout) as deadline:
-                stream = await self.speech.synthesize(socket.state, {'model': session.model, 'voice': session.audio.output.voice, 'input': text}, realtime=True)
-                if not isinstance(stream, WaveStream):
-                    error = json.loads(stream.body)['error']
-                    await self.error(socket, error['code'], error['message'])
-                    return
-                try:
-                    if automatic:
-                        deadline.reschedule(asyncio.get_running_loop().time() + timeout)
-                    await socket.send_json({'type': 'response.created', 'response': {'id': response_id, 'status': 'in_progress'}})
-                    await self.send_pcm(socket, stream, event)
-                finally:
-                    await stream.aclose()
-                await socket.send_json({'type': 'response.output_audio.done', **event})
-                await socket.send_json({'type': 'response.done', 'response': {'id': response_id, 'status': 'completed'}})
-        except (ValueError, httpx.HTTPError):
-            await self.error(socket, 'speech_stream_failed', 'The speech server returned incomplete audio.')
-
-    @staticmethod
-    async def send_pcm(socket, stream, event):
-        skip, remaining = stream.info['offset'], stream.info['data_size']
-        remainder = b''
-        async for chunk in stream.chunks():
-            if skip:
-                chunk = chunk[skip:]
-                skip = 0
-            if remaining != UNKNOWN_SIZE:
-                chunk = chunk[:remaining]
-                remaining -= len(chunk)
-            chunk = remainder + chunk
-            length = len(chunk) & ~1
-            remainder = chunk[length:]
-            for start in range(0, length, PCM_CHUNK_BYTES):
-                pcm = chunk[start:min(start + PCM_CHUNK_BYTES, length)]
-                await socket.send_json({'type': 'response.output_audio.delta', **event,
-                                        'delta': base64.b64encode(pcm).decode('ascii')})
+            async with self.speech.open(socket.state, grant.model_id, text, output.voice, output.language) as chunks:
+                await socket.send_json({'type': 'response.created', 'response': {'id': response_id, 'status': 'in_progress'}})
+                async for chunk in chunks:
+                    for offset in range(0, len(chunk), PCM_CHUNK_BYTES):
+                        pcm = chunk[offset:offset + PCM_CHUNK_BYTES]
+                        await socket.send_json({'type': 'response.output_audio.delta', **event,
+                                                'delta': base64.b64encode(pcm).decode('ascii')})
+            await socket.send_json({'type': 'response.output_audio.done', **event})
+            await socket.send_json({'type': 'response.done', 'response': {'id': response_id, 'status': 'completed'}})
+        except ServiceError as exc:
+            await self.error(socket, exc.code, exc.detail)
 
     @staticmethod
     async def error(socket, code, message):
@@ -249,17 +222,36 @@ def install_realtime_routes(app, speech):
 
     @app.post(CLIENT_SECRETS, operation_id='compute__realtime_client_secret', tags=['Services'],
               response_model=ClientSecretResponse, responses=problem_responses(400, 401, 429, 503),
-              openapi_extra={'security': [{}], 'x-websocket': {
+              openapi_extra={'security': [{}], 'requestBody': {'content': {
+                  'application/json': {'example': {'session': {'model': 'pocket-tts'}}},
+              }}, 'x-websocket': {
                   'path': REALTIME, 'query': {'model': 'The model from the issued session'},
                   'subprotocols': ['realtime', SECRET_PROTOCOL + '{value}'],
                   'client-events': ['response.create'],
+                  'client-event-example': {'type': 'response.create', 'response': {'input': [{
+                      'type': 'message', 'role': 'user',
+                      'content': [{'type': 'input_text', 'text': 'Guten Morgen.'}],
+                  }]}},
                   'server-events': ['session.created', 'response.created', 'response.output_audio.delta',
                                     'response.output_audio.done', 'response.done', 'error'],
               }})
     async def client_secret(body: ClientSecretRequest, request: Request,
                             authorization: str | None = Depends(bearer_header)):
-        """Issue a single-use client secret for the Realtime text-to-speech WebSocket at /v1/realtime. Configure a SUSI API key to require its Bearer value here. The secret expires within 60 seconds and is bound to the model and request Origin. Send the same model as the WebSocket query parameter and offer the realtime and openai-insecure-api-key.{value} subprotocols. After session.created send one response.create with a user input_text message of up to 4096 characters. The socket emits base64 audio deltas in signed 16-bit little-endian mono PCM at 24 kHz, followed by response.done on success. Both public model IDs use the same enabled synthesis pool. Realtime voice IDs can map to provider voices through realtime_voices. The default marin maps to the model's configured voice. The service uses the same synthesis fleet as WAV output to read the text verbatim and accepts text-only input and audio-only output. On Apple Silicon Macs without explicit tts or speech configuration, the first response.create checks local Ollama and prepares phonon:de. Concurrent narrations and WAV requests share any download. Setup failures emit an error event with the cause. Client secrets are process-local. Route both HTTP and WebSocket requests to the same process."""
+        """Issue a single-use secret for a Realtime narration session. A missing Chatterbox runtime returns 503.
+
+        Send the configured SUSI Bearer key if one is set. Within 60 seconds, open the WebSocket
+        on the same Brain process with the issued model, matching Origin and both subprotocols
+        listed in `x-websocket`. After `session.created`, send one user text of up to 4,096
+        characters using the example event. The session binds tts-1 to the default model at issue time. Each audio delta carries base64-encoded 24 kHz
+        mono signed 16-bit little-endian PCM. Success ends with `response.done`.
+
+        Choose an enabled synthesis model or tts-1 for the configured default. The marin voice uses its default speaker.
+        Clients can request any enabled voice by name. For Chatterbox, session.audio.output.language can override the
+        configured language for this narration. Model load or synthesis failures emit an error event. A worker crash
+        or audio timeout ends this narration. A later session can start a new worker.
+        """
         response = realtime.issue(body, request, authorization)
         return JSONResponse(response.model_dump(mode='json'), headers={'Cache-Control': 'no-store'})
 
     app.add_api_websocket_route(REALTIME, realtime.connect)
+    return realtime

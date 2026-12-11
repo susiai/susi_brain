@@ -1,10 +1,7 @@
 /* Run with node --test test/test_audio_input.mjs; no microphone is accessed. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
-
-const source = await readFile(new URL('../docs/audio.js', import.meta.url));
-const {MicrophoneCapture, MAX_AUDIO_BYTES, audioFileError, recordingName, mountSpeech} = await import('data:text/javascript;base64,' + source.toString('base64'));
+import {MicrophoneCapture, MAX_AUDIO_BYTES, audioFileError, recordingName, mountSpeech} from '../docs/audio.js';
 const flush = () => new Promise(resolve => queueMicrotask(resolve));
 
 function fixture({permission, Recorder} = {}) {
@@ -138,11 +135,11 @@ test('recorder failures release resources without uploading audio', async () => 
   f.capture.dispose();
 });
 
-function speechFixture(t, fetch) {
+async function speechFixture(t, fetch, ids = ['tiny.en'], captureOptions = {mediaDevices: null, Recorder: null}) {
   const nodes = [];
   class Element extends EventTarget {
     constructor(tag, text = '', attributes = {}) {
-      super(); this.tag = tag; this.textContent = text; this.attributes = {...attributes}; this.children = [];
+      super(); this.tag = tag; this.value = ''; this.textContent = text; this.attributes = {...attributes}; this.children = [];
       this.classList = {add() {}, remove() {}, toggle() {}};
       nodes.push(this);
     }
@@ -150,20 +147,20 @@ function speechFixture(t, fetch) {
     replaceChildren(...children) { this.children = children; }
     setAttribute(name, value) { this.attributes[name] = value; }
   }
-  const descriptors = ['document', 'window'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  const document = Object.getOwnPropertyDescriptor(globalThis, 'document');
   Object.defineProperty(globalThis, 'document', {configurable: true, value: {createElementNS: (ns, tag) => new Element(tag)}});
-  Object.defineProperty(globalThis, 'window', {configurable: true, value: new EventTarget()});
   t.mock.method(globalThis, 'fetch', fetch);
   const view = mountSpeech({panel: new Element('panel'), root: '/proxy/api/v1/compute',
-    node: (tag, text, attributes) => new Element(tag, text, attributes), captureOptions: {mediaDevices: null, Recorder: null}});
+    api: async path => { assert.equal(path, '/stt/models'); return {data: ids.map(id => ({id}))}; },
+    node: (tag, text, attributes) => new Element(tag, text, attributes), captureOptions});
+  await view.refresh();
   t.after(() => {
     view.dispose();
-    for (const [name, descriptor] of descriptors) {
-      if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete globalThis[name];
-    }
+    if (document) Object.defineProperty(globalThis, 'document', document);
+    else delete globalThis.document;
   });
   const find = name => nodes.find(element => element.attributes.id === name || element.attributes['aria-label'] === name);
-  return {find, drop(files) {
+  return {find, view, drop(files) {
     const event = new Event('drop', {cancelable: true}); event.dataTransfer = {files};
     assert.equal(find('Audio drop zone').dispatchEvent(event), false);
   }};
@@ -174,12 +171,28 @@ async function until(check) {
   assert.ok(check(), 'Expected the upload state to settle.');
 }
 
+test('model options follow the Mac estimate and retain a manual selection on refresh', async t => {
+  const ids = ['large-v2', 'upload.pt', 'medium.en', 'turbo', 'large-v3-turbo', 'small.en',
+    'vosk/vosk-model-small-en-us-0.15', 'base', 'tiny'];
+  const f = await speechFixture(t, () => assert.fail('Unexpected transcription'), ids);
+  const model = f.find('Transcription model');
+  assert.deepEqual(model.children.map(option => option.attributes.value), [
+    'tiny', 'base', 'vosk/vosk-model-small-en-us-0.15', 'small.en', 'large-v3-turbo',
+    'turbo', 'medium.en', 'large-v2', 'upload.pt']);
+  assert.match(model.children.at(-1).textContent, /speed unknown/);
+  assert.equal(model.value, 'tiny');
+  model.value = 'large-v2';
+  await f.view.refresh();
+  assert.equal(model.value, 'large-v2');
+});
+
 test('dropping audio immediately posts multipart to the prefixed API and renders plain text', async t => {
   let calls = 0;
-  const f = speechFixture(t, async (url, options) => {
+  const f = await speechFixture(t, async (url, options) => {
     calls++;
-    assert.equal(url, '/proxy/v1/audio/transcriptions');
-    assert.equal(options.body.get('model'), 'small');
+    assert.equal(url, '/proxy/api/v1/compute/stt/audio/transcriptions');
+    assert.equal(options.body.get('model'), 'tiny.en');
+    assert.equal(options.body.get('language'), null);
     assert.equal(options.body.get('file').name, 'Grüße.webm');
     assert.equal(options.body.get('file').type, 'audio/webm');
     assert.equal(await options.body.get('file').text(), 'encoded-audio');
@@ -193,16 +206,76 @@ test('dropping audio immediately posts multipart to the prefixed API and renders
   assert.equal(f.find('Audio file').disabled, false);
 });
 
+test('a microphone recording shows and sends the selected STT model with its WebM audio', async t => {
+  const {stream, FakeRecorder} = fixture();
+  const modelId = 'german.pt';
+  let request, finish;
+  const f = await speechFixture(t, (url, options) => {
+    request = {url, body: options.body};
+    return new Promise(resolve => { finish = resolve; });
+  }, ['tiny.en', modelId], {mediaDevices: {getUserMedia: async () => stream}, Recorder: FakeRecorder});
+  const model = f.find('Transcription model'), status = f.find('audio-status');
+  model.value = modelId;
+  model.dispatchEvent(new Event('change'));
+  f.find('Spoken language').value = 'DE';
+  f.find('Start microphone recording').dispatchEvent(new Event('click'));
+  await until(() => f.find('Stop recording and transcribe'));
+  assert.equal(model.disabled, true);
+  assert.ok(status.textContent.includes(modelId));
+  assert.equal(f.find('Spoken language').disabled, true);
+  f.find('Spoken language').value = 'fr';
+  f.find('Stop recording and transcribe').dispatchEvent(new Event('click'));
+  await until(() => request);
+  assert.equal(request.url, '/proxy/api/v1/compute/stt/audio/transcriptions');
+  assert.equal(request.body.get('model'), modelId);
+  assert.equal(request.body.get('language'), 'de');
+  assert.equal(request.body.get('file').name, 'microphone.webm');
+  assert.equal(request.body.get('file').type, 'audio/webm;codecs=opus');
+  assert.equal(status.textContent, 'Microphone recording · Transcribing with ' + modelId + '…');
+  finish(Response.json({text: 'Guten Tag.'}));
+  await until(() => status.textContent === 'Transcription complete.');
+  const details = f.find('Transcription result').children.at(-1).textContent;
+  assert.ok(details.includes('Microphone recording · Model: ' + modelId));
+  assert.doesNotMatch(details, /\.webm/);
+  assert.equal(model.disabled, false);
+});
+
 test('legacy HTTP-200 error objects are shown as transcription failures', async t => {
-  const f = speechFixture(t, async () => new Response(JSON.stringify({error: 'No file provided'}), {status: 200}));
+  const f = await speechFixture(t, async () => new Response(JSON.stringify({error: 'No file provided'}), {status: 200}));
   f.drop([new File(['audio'], 'sample.wav', {type: 'audio/wav'})]);
   await until(() => f.find('audio-status').textContent.startsWith('Transcription failed:'));
   assert.match(f.find('audio-status').textContent, /No file provided/);
   assert.equal(f.find('audio-transcript').textContent, 'No transcript available.');
 });
 
-test('invalid drops never upload and give a visible error', t => {
-  const f = speechFixture(t, () => { assert.fail('Invalid drops must not trigger inference.'); });
+test('invalid drops never upload and give a visible error', async t => {
+  const f = await speechFixture(t, () => { assert.fail('Invalid drops must not trigger inference.'); });
   f.drop([new File(['document'], 'readme.html', {type: 'text/html'})]);
   assert.match(f.find('audio-status').textContent, /Choose an audio file/);
+});
+
+test('empty STT discovery disables uploads and explains how to load a model', async t => {
+  const f = await speechFixture(t, () => assert.fail('Unexpected transcription'), []);
+  assert.equal(f.find('Audio file').disabled, true);
+  assert.match(f.find('audio-status').textContent, /No transcription models loaded/);
+});
+
+test('file uploads omit a previous Whisper language after selecting Vosk', async t => {
+  const hints = [];
+  const f = await speechFixture(t, async (url, options) => {
+    hints.push(options.body.get('language'));
+    return Response.json({text: 'ok'});
+  }, ['tiny', 'vosk/english']);
+  const language = f.find('Spoken language');
+  const model = f.find('Transcription model');
+  const file = new File(['samples'], 'sample.wav', {type: 'audio/wav'});
+  language.value = ' EN ';
+  f.drop([file]);
+  await until(() => f.find('audio-status').textContent === 'Transcription complete.');
+  model.value = 'vosk/english';
+  model.dispatchEvent(new Event('change'));
+  assert.equal(language.disabled, true);
+  f.drop([file]);
+  await until(() => f.find('audio-status').textContent === 'Transcription complete.');
+  assert.deepEqual(hints, ['en', null]);
 });

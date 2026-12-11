@@ -1,11 +1,12 @@
 """Process-local model load, request counts and routing for chat and speech services."""
 
-import asyncio
 import hashlib
 import math
 from datetime import UTC, datetime
 
 from .config import speech_model_key
+from .performance import ChatPerformance
+from .shared.http.errors import ServiceError
 
 
 def endpoint_id(endpoint):
@@ -18,6 +19,7 @@ class RoutingActivity:
     def __init__(self):
         self.active = {}
         self.calls = {}
+        self.performance = {}
         self.listeners = set()
 
     def changed(self):
@@ -57,23 +59,16 @@ class ChatRouting:
         self.activity = activity or RoutingActivity()
         self.active = self.activity.active
         self.measurements = {}
+        self.inference_results = {}
         self.last_selected = {}
-        self.audio_active = {'stt': {}, 'tts': {}}
-        self.audio_last = {'stt': {}, 'tts': {}}
         self.selections = 0
 
     def configure(self, settings):
         self.settings = settings
-        pools = (self.endpoints, settings.audio_endpoints('stt'), settings.audio_endpoints('tts'))
-        self.ollama_urls = {e.url for pool in pools for e in pool if e.provider == 'ollama'}
-        if settings.tts is None:
-            self.ollama_urls.update(e.url for e in settings.audio_endpoints('tts'))
+        self.ollama_urls = {e.url for e in self.endpoints if e.provider == 'ollama'}
 
     def snapshot(self):
         configured = {endpoint.url: endpoint for endpoint in self.endpoints}
-        for service in ('stt', 'tts'):
-            for endpoint in self.settings.audio_endpoints(service):
-                configured.setdefault(endpoint.url, endpoint)
         endpoints = [{
             'id': endpoint_id(endpoint), 'url': endpoint.url,
             'active_connections': self.count(endpoint),
@@ -94,18 +89,13 @@ class ChatRouting:
                 return (key, key.removesuffix(':latest'))
         return (model.casefold(),)
 
-    def model_load(self, endpoint, model):
-        active = self.active.get(endpoint.url, {})
-        return sum(active.get(key, {}).get('count', 0) for key in self.model_keys(endpoint.url, model))
-
     def reserve(self, endpoint, model, service=None):
         """Calibration occupies capacity. Only client assignments increment routed totals."""
         if service is not None:
             calls = self.activity.calls.setdefault((endpoint.url, model.casefold()), {'model': model, 'count': 0})
             calls['count'] += 1
             calls['last_routed_at'] = datetime.now(UTC)
-        service_counts = self.audio_active[service].setdefault(endpoint.url, {}) if service in self.audio_active else None
-        return Connection(self.active.setdefault(endpoint.url, {}), model, service_counts,
+        return Connection(self.active.setdefault(endpoint.url, {}), model, None,
                           calibration=service is None, changed=self.activity.changed)
 
     def measurement(self, endpoint, model):
@@ -114,37 +104,6 @@ class ChatRouting:
             return records[model]
         key = endpoint.model_key(model)
         return next((value for name, value in records.items() if endpoint.model_key(name) == key), {})
-
-    def speech_expected(self, endpoint, model, voice):
-        record = self.measurement(endpoint, model)
-        metrics = record.get('metrics') or {}
-        if record.get('task') != 'speech' or record.get('voice') != voice:
-            metrics = {}
-        return {name: (value if type(value := metrics.get(name)) in (int, float)
-                      and math.isfinite(value) and value >= 0 else None)
-                for name in ('ttfa_seconds', 'real_time_factor')}
-
-    def audio_key(self, service, endpoint, model):
-        name = speech_model_key(model) if service == 'tts' and self.settings.tts is None else endpoint.model_key(model)
-        return endpoint.url, name
-
-    def select_audio(self, service, candidates):
-        """Rotate equally loaded model/endpoint pairs. Rank and measured speed break initial ties."""
-        def key(item):
-            endpoint, model, ranking, voice = item
-            speed = ()
-            if service == 'tts':
-                metrics = self.speech_expected(endpoint, model, voice)
-                rtf, ttfa = metrics['real_time_factor'], metrics['ttfa_seconds']
-                speed = (rtf is None, rtf or 0, ttfa is None, ttfa or 0)
-            last_used = self.audio_last[service].get(self.audio_key(service, endpoint, model), 0)
-            return (self.model_load(endpoint, model), self.count(endpoint), last_used, -ranking, *speed)
-        if not candidates:
-            return None
-        endpoint, model, _, voice = min(candidates, key=key)
-        self.selections += 1
-        self.audio_last[service][self.audio_key(service, endpoint, model)] = self.selections
-        return endpoint, model, voice, self.reserve(endpoint, model, service)
 
     def expected(self, endpoint, model):
         """Copy valid calibration metrics for this exact endpoint/model pair."""
@@ -159,58 +118,54 @@ class ChatRouting:
         ttft = measured('ttft_seconds')
         return {'tokens_per_second': rate, 'ttft_seconds': ttft}
 
-    def _speed(self, endpoint, model):
-        metrics = self.expected(endpoint, model)
+    def observe(self, endpoint, rate, ttft):
+        profile = self.activity.performance.setdefault(endpoint.url, ChatPerformance())
+        profile.tokens_per_second.observe(rate)
+        profile.ttft_seconds.observe(ttft)
+        self.activity.changed()
+
+    def _speed(self, endpoint, metrics):
         rate, ttft = metrics['tokens_per_second'], metrics['ttft_seconds']
+        live = self.activity.performance.get(endpoint.url)
+        if live:
+            if live.tokens_per_second.value is not None:
+                rate = live.tokens_per_second.value
+            if live.ttft_seconds.value is not None:
+                ttft = live.ttft_seconds.value
         return (rate is None, -rate if rate is not None else 0,
                 ttft is None, ttft if ttft is not None else 0)
 
     def select(self, group, inventories):
         """Select and reserve without awaiting, so concurrent requests see the reservation."""
-        candidates = []
+        candidates, untried = [], []
+        calibrated = False
+        busy = False
         configured_models = self.settings.chat_models(group)
         for endpoint_index, (endpoint, inventory) in enumerate(zip(self.endpoints, inventories)):
             advertised = {endpoint.model_key(name): name for name in reversed(inventory)}
             models = [(index, model, advertised[endpoint.model_key(model.name)])
                       for index, model in enumerate(configured_models)
-                      if (model.endpoints is None or endpoint.url in model.endpoints)
+                      if model.allows_endpoint(endpoint)
                       and endpoint.model_key(model.name) in advertised]
-            load = self.count(endpoint)
+            if models and self.count(endpoint):
+                busy = True
+                continue
             for model_index, configured, model in models:
-                key = (self.model_load(endpoint, model), load, -configured.ranking if group == 'smart' else 0,
-                       *self._speed(endpoint, model), model_index, self.last_selected.get(endpoint.url, 0), endpoint_index)
-                candidates.append((key, endpoint, model))
+                baseline = self.expected(endpoint, model)
+                calibrated |= any(value is not None for value in baseline.values())
+                key = (*self._speed(endpoint, baseline), -configured.ranking if group == 'smart' else 0,
+                       self.last_selected.get(endpoint.url, 0), model_index, endpoint_index)
+                candidate = (key, endpoint, model)
+                candidates.append(candidate)
+                if endpoint.url not in self.last_selected and endpoint.url not in self.activity.performance:
+                    untried.append(candidate)
         if not candidates:
+            if busy:
+                raise ServiceError(503, 'providers_busy', 'All providers for this model group are busy. Retry later.')
             return None
-        _, endpoint, model = min(candidates, key=lambda item: item[0])
+        # Without calibration each free provider gets an initial real request.
+        pool = untried if untried and not calibrated else candidates
+        _, endpoint, model = min(pool, key=lambda item: item[0])
         self.selections += 1
         self.last_selected[endpoint.url] = self.selections
         return endpoint, model, self.reserve(endpoint, model, 'chat')
-
-
-async def audio_target(chat, settings, routing, service, routes, *, voice=None, realtime=False, verify_voice=None):
-    legacy = service == 'tts' and settings.tts is None
-
-    async def candidates(endpoint):
-        allowed = [route for route in routes if route.endpoints is None or endpoint.url in route.endpoints]
-        if not allowed:
-            return []
-        key = speech_model_key if legacy else endpoint.model_key
-        names = {key(name): name for name in await chat.models(endpoint)}
-        found = []
-        for route in allowed:
-            model = names.get(key(route.name))
-            if model is None:
-                continue
-            selected_voice = None
-            if service == 'tts':
-                selected_voice = voice or route.voice
-                if realtime:
-                    selected_voice = route.realtime_voices.get(voice, route.voice if voice == 'marin' else voice)
-                if (legacy or endpoint.provider == 'ollama') and not await verify_voice(endpoint, model, selected_voice):
-                    continue
-            found.append((endpoint, model, route.ranking, selected_voice))
-        return found
-
-    choices = await asyncio.gather(*(candidates(e) for e in settings.audio_endpoints(service)))
-    return routing.select_audio(service, [item for endpoint in choices for item in endpoint])

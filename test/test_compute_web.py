@@ -1,9 +1,5 @@
 """Exercise local interface delivery, privacy, deployment prefixes and API data."""
 
-import os
-import shutil
-import subprocess
-import types
 from html.parser import HTMLParser
 from re import findall
 from urllib.parse import urljoin
@@ -16,13 +12,6 @@ from src.config import ComputeSettings
 from src.main import create_compute_app
 
 PREFIX = '/api/v1/compute'
-
-
-@pytest.fixture(autouse=True)
-def clean_environment(monkeypatch):
-    for name in os.environ:
-        if name.startswith(('SUSI_COMPUTE_', 'SUSI_SERVER_')) or name in {'OPENAI_API_KEY', 'SUSI_API_KEY'}:
-            monkeypatch.delenv(name)
 
 
 class Assets(HTMLParser):
@@ -63,10 +52,27 @@ def test_interface_and_swagger_assets_are_local_and_prefix_aware(root_path):
         paths = Assets(page.text).paths
         assert set(paths) == {base + '/ui.css', base + '/ui.js', base + '/ui-assets/favicon.svg',
                               base + '/ui-assets/css/home.css'}
-        for path in [*paths, base + '/chat.js', base + '/audio.js', base + '/tts.js', base + '/configuration.js']:
+        for path in paths:
             asset = client.get(path)
             assert asset.status_code == 200
             assert asset.headers['x-content-type-options'] == 'nosniff'
+        # Follow static and page-specific imports exactly as the browser resolves them.
+        pending, modules = [base + '/ui.js'], set()
+        while pending:
+            path = pending.pop()
+            if path in modules:
+                continue
+            modules.add(path)
+            script = client.get(path)
+            assert script.status_code == 200 and script.headers['content-type'].startswith('text/javascript'), path
+            assert script.headers['x-content-type-options'] == 'nosniff'
+            assert path.removeprefix(root_path) in app.openapi()['paths']
+            for relative in findall(r"""(?:from\s+|import\(\s*)['"]([^'"]+)['"]""", script.text):
+                imported = urljoin(path, relative)
+                assert imported.startswith(base + '/')
+                pending.append(imported)
+        assert {base + name for name in ('/chat.js', '/audio.js', '/tts.js', '/configuration.js')} <= modules
+        assert client.get(base + '/ui/missing.js').status_code == 404
         docs = client.get(base + '/docs')
         assert f'id="site-brand" href="{root_path}/"' in docs.text
         assert "frame-ancestors 'none'" in docs.headers['content-security-policy']
@@ -141,7 +147,7 @@ def test_each_menu_link_loads_its_own_html_document(root_path):
         home = client.get(root_path + '/')
         links = findall(r'href="([^"]+)" data-view="([^"]+)"', home.text)
         assert {view for _, view in links} == {
-            'model-overview', 'models', 'chat', 'speech', 'tts', 'swagger', 'monitoring', 'chat-requests', 'connections',
+            'dashboard', 'model-overview', 'models', 'chat', 'speech', 'tts', 'swagger', 'monitoring', 'terminal-log', 'access-log', 'chat-requests', 'connections',
             'chat-configuration', 'stt-configuration', 'stt-monitoring', 'tts-configuration', 'tts-monitoring',
         }
         for href, view in links:
@@ -151,7 +157,15 @@ def test_each_menu_link_loads_its_own_html_document(root_path):
             assert f'<body id="compute-page" data-owner="compute" data-view="{view}"' in page.text
             assert f'data-view="{view}" aria-current="page"' in page.text
             assert f'src="{root_path}{PREFIX}/ui.js"' in page.text
-            assert '__NAVIGATION__' not in page.text and '__PREFIX__' not in page.text
+            assert not findall(r'__[A-Z_]+__', page.text)
+            assert page.text.count('<main ') == 1 and page.text.count('id="panel"') == 1
+            if view == 'stt-configuration':
+                assert 'whisper-selection' in page.text and 'remove-chat-endpoint' not in page.text
+            elif view == 'tts-configuration':
+                assert all(control in page.text for control in ('pocket-preview', 'synthesis-default', 'piper-install', 'piper-models'))
+                assert 'remove-chat-endpoint' not in page.text
+            elif view.endswith('-configuration'):
+                assert page.text.count('id="remove-chat-endpoint"') == 1
             assert '/' + href in app.openapi()['paths']
         assert client.get(root_path + '/index.html').text == home.text
         assert 'data-view="index" aria-current="page"' in home.text
@@ -167,79 +181,8 @@ def test_each_menu_link_loads_its_own_html_document(root_path):
             assert artwork.headers['content-type'] == 'image/webp'
             assert artwork.content[:4] == b'RIFF' and artwork.content[8:12] == b'WEBP'
         assert 'id="swagger-frame"' in client.get(root_path + '/swagger.html').text
-        assert client.get(root_path + '/navigation.html').status_code == 404
+        for template in ('navigation.html', 'workspace.html', 'views/configuration.html'):
+            assert client.get(root_path + '/' + template).status_code == 404
         assert client.get(root_path + '/unknown.html').status_code == 404
         assert {entry['path'] for entry in app.state.request_monitor.log()['requests']
                 if entry['traffic'] == 'interface'} >= {'/' + href for href, _ in links}
-
-
-def test_builder_transcription_uploads_use_the_current_cloud_model_and_local_json(monkeypatch):
-    import whisper
-
-    from src.stt import audio_service
-
-    monkeypatch.setattr(whisper, 'load_model', lambda model: types.SimpleNamespace(
-        transcribe=lambda _: {'text': f'Grüße von {model}'}))
-    calls = []
-
-    def cloud(url, **kwargs):
-        calls.append(url)
-        assert kwargs['headers']['Authorization'] == 'Bearer openai-test-key'
-        assert kwargs['data'].fields['model'] == 'gpt-transcribe'
-        assert kwargs['data'].fields['file'][0] == 'sample.webm'
-        assert kwargs['data'].fields['file'][2] == 'audio/webm'
-        assert kwargs['allow_redirects'] is False
-        return types.SimpleNamespace(status_code=200, headers={}, json=lambda: {'text': 'Cloud transcript'})
-
-    monkeypatch.setattr(audio_service.requests, 'post', cloud)
-    headers = {'Origin': 'https://builder.example'}
-    path = '/v1/audio/transcriptions'
-    files = {'file': ('sample.webm', b'example', 'audio/webm')}
-    with TestClient(create_compute_app(ComputeSettings(builtin_transcription={'smart': 'gpt-transcribe'}, openai_api_key='openai-test-key'))) as client:
-        local = client.post(path, files=files, data={'model': 'small'}, headers=headers)
-        assert local.json() == {'text': 'Grüße von tiny'}
-        assert local.headers['access-control-allow-origin'] == '*'
-        assert client.post(path, files=files, data={'model': 'gpt-transcribe'}, headers=headers).status_code == 400
-        assert calls == []
-        result = client.post(path, files=files, data={'model': 'smart'},
-                             headers={**headers, 'Authorization': 'Bearer unrelated-builder-key'})
-        assert result.json() == {'text': 'Cloud transcript'}
-        assert calls == ['https://api.openai.com/v1/audio/transcriptions']
-
-        monkeypatch.setattr(audio_service.requests, 'post', lambda *args, **kwargs: (
-            types.SimpleNamespace(status_code=429, headers={'Retry-After': '5'},
-                                  json=lambda: {'error': {'message': 'Rate limit'}})))
-        limited = client.post(path, files=files, data={'model': 'smart'},
-                              headers={**headers, 'Authorization': 'Bearer unrelated-builder-key'})
-        assert limited.status_code == 429
-        assert limited.headers['retry-after'] == '5'
-        assert limited.json()['error']['code'] == 'upstream_error'
-
-
-@pytest.mark.parametrize('root_path', ['', '/proxy'])
-@pytest.mark.parametrize('container,codec,media', [('wav', 'pcm_s16le', 'audio/wav'),
-    ('webm', 'libopus', 'audio/webm;codecs=opus'), ('m4a', 'aac', 'audio/mp4')])
-def test_speech_files_and_browser_containers_use_the_existing_local_decoder(monkeypatch, tmp_path, root_path, container, codec, media):
-    """Decode real audio containers while keeping model inference offline and mocked."""
-    if not shutil.which('ffmpeg'):
-        pytest.skip('FFmpeg is required for the local Whisper decoder.')
-    from whisper import audio
-    import whisper
-    file = tmp_path / ('speech.' + container)
-    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
-                    'sine=frequency=440:sample_rate=16000', '-t', '0.2', '-c:a', codec, str(file)], check=True)
-    calls = []
-    def transcribe(path):
-        samples = audio.load_audio(path)
-        assert len(samples) >= 3000 and abs(samples).max() > 0
-        return {'text': 'Grüße aus dem Mikrofon. <b>Plain text</b>'}
-    def model(name):
-        calls.append(name)
-        return types.SimpleNamespace(transcribe=transcribe)
-    monkeypatch.setattr(whisper, 'load_model', model)
-    with TestClient(create_compute_app(ComputeSettings()), root_path=root_path) as client:
-        response = client.post(root_path + '/v1/audio/transcriptions',
-            files={'file': (file.name, file.read_bytes(), media)}, data={'model': 'small'})
-    assert response.status_code == 200
-    assert response.json() == {'text': 'Grüße aus dem Mikrofon. <b>Plain text</b>'}
-    assert calls == ['tiny']

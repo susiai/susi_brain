@@ -11,10 +11,12 @@ from uuid import uuid4
 from starlette.requests import ClientDisconnect
 from .shared.observability.daily_log import BufferedDailyLog
 from .chat.chat_access import CHAT_COMPLETIONS_PATH, CHAT_LOG_CAPACITY, ChatAccess
-from .web import PAGE_PATHS
+from .web import INTERFACE_PATHS, PAGE_PATHS, PREFIX
 
 INTERVALS = {'minute': (60, 60), 'ten_minutes': (600, 144), 'hour': (3600, 168), 'day': (86400, 30)}
 MAX_BUCKETS = 1440
+WORKLOAD_AREAS = ('chat', 'transcription', 'synthesis', 'files', 'search', 'models', 'calibration',
+                  'configuration', 'monitoring', 'system', 'interface', 'other')
 RECORD_FIELDS = {'id', 'instance_id', 'completion_id', 'request_id', 'method', 'path', 'started_at',
                  'finished_at', 'duration_seconds', 'status_code', 'phase', 'state', 'traffic',
                  'request_bytes', 'response_bytes', 'model_group', 'model', 'endpoint_id'}
@@ -31,7 +33,7 @@ def valid_record(value):
                 and isinstance(value['path'], str)
                 and value['phase'] == 'finished' and value['state'] in ('completed', 'failed', 'cancelled', 'disconnected')
                 and value['traffic'] in ('api', 'interface', 'monitoring')
-                and value['model_group'] in ('smart', 'small', 'speech', 'transcription', None)
+                and value['model_group'] in ('smart', 'small', 'whisper-1', 'speech', 'transcription', None)
                 and (value['status_code'] is None or type(value['status_code']) is int and 100 <= value['status_code'] <= 599)
                 and all(value[key] is None or isinstance(value[key], str) for key in ('request_id', 'model', 'endpoint_id'))
                 and type(value['duration_seconds']) in (int, float) and math.isfinite(value['duration_seconds'])
@@ -50,6 +52,35 @@ def relative_path(scope):
     return path[len(root):] if root and path.startswith(root + '/') else path
 
 
+def workload_area(path, traffic, method):
+    if method == 'GET' and path in (PREFIX + '/monitoring/workload', PREFIX + '/monitoring/histogram'):
+        return None
+    if traffic == 'interface':
+        return 'interface'
+    if traffic == 'monitoring':
+        return 'monitoring'
+    if path == CHAT_COMPLETIONS_PATH:
+        return 'chat'
+    if path in ('/v1/audio/transcriptions', PREFIX + '/stt/audio/transcriptions'):
+        return 'transcription'
+    if path in (PREFIX + '/tts/audio/speech', '/v1/audio/speech', '/v1/realtime/client_secrets', PREFIX + '/speech'):
+        return 'synthesis'
+    if method == 'POST' and path == PREFIX + '/data/search':
+        return 'search'
+    if path.startswith(PREFIX + '/data/'):
+        return 'files'
+    if (path in (PREFIX + '/stt/models', PREFIX + '/tts/models', '/v1/models', PREFIX + '/chat/connections')
+            or path.startswith(PREFIX + '/tts/models/')):
+        return 'models'
+    if path.startswith(PREFIX + '/'):
+        resource = path[len(PREFIX) + 1:].partition('/')[0]
+        if resource in ('configuration', 'calibration'):
+            return resource
+        if resource in ('system', 'health', 'status', 'capabilities'):
+            return 'system'
+    return 'other'
+
+
 class RequestMonitor:
     def __init__(self, capacity=10000, *, clock=None, wall_clock=None, log_directory=None):
         self.clock, self.wall_clock = clock or time.monotonic, wall_clock or time.time
@@ -58,9 +89,10 @@ class RequestMonitor:
         self.active, self.observed_since = {}, self.started_at
         self._chat_accesses = deque(maxlen=CHAT_LOG_CAPACITY)
         self.received = self.finished = self.errors = self.cancelled = 0
+        self.area_counts = {area: {'active': 0, 'finished': 0, 'failed': 0} for area in WORKLOAD_AREAS}
         self.buckets = {name: {} for name in INTERVALS}
         self.log_store = BufferedDailyLog(log_directory, prefix='requests', capacity=capacity,
-            clock=self.wall_clock, sequence_field='completion_id', validate=valid_record, on_restore=self._restore)
+            clock=self.wall_clock, sequence_field='completion_id', validate=valid_record, on_restore=self._restore, background_restore=True)
 
     def start(self):
         self.log_store.start()
@@ -100,9 +132,11 @@ class RequestMonitor:
             path = relative_path(scope)
             traffic = ('monitoring' if path == '/api/v1/compute/monitoring' or path.startswith('/api/v1/compute/monitoring/')
                        else 'interface' if path.startswith(('/api/v1/compute/ui', '/api/v1/compute/docs'))
-                       or path in PAGE_PATHS or path in ('/api/v1/compute/configuration.js', '/api/v1/compute/openapi.json', '/api/v1/compute/chat.js',
-                                   '/api/v1/compute/audio.js', '/api/v1/compute/tts.js') else 'api')
-            record = {'id': self.received, 'method': scope['method'], 'started_at': timestamp(self.wall_clock()),
+                       or path in INTERFACE_PATHS else 'api')
+            area = workload_area(path, traffic, scope['method'])
+            if area:
+                self.area_counts[area]['active'] += 1
+            record = {'id': self.received, 'method': scope['method'], '_area': area, 'started_at': timestamp(self.wall_clock()),
                       'status_code': None, 'phase': 'processing', 'request_bytes': 0, 'response_bytes': 0,
                       'traffic': traffic, '_scope': scope, '_clock': self.clock(),
                       '_namespace': '/v1' if path == '/v1' or path.startswith('/v1/') else '/api',
@@ -176,11 +210,21 @@ class RequestMonitor:
             failed, cancelled = outcome == 'failed', outcome in ('cancelled', 'disconnected')
             self.errors += failed
             self.cancelled += cancelled
+            if area := record['_area']:
+                counts = self.area_counts[area]
+                counts['active'] -= 1
+                counts['finished'] += 1
+                counts['failed'] += int(failed)
             public = self._public(record)
             public.update(state=outcome, phase='finished', finished_at=timestamp(finished_at))
-            self.log_store.log(public, at=finished_at)
             del self.active[record['id']]
             self._aggregate(public)
+            self.log_store.log(public, at=finished_at)
+
+    def workload(self):
+        with self.lock:
+            return {'generated_at': timestamp(self.wall_clock()), 'process_started_at': timestamp(self.started_at),
+                    'areas': {area: counts.copy() for area, counts in self.area_counts.items()}}
 
     @staticmethod
     def _chat_progress(record, now):
@@ -207,7 +251,8 @@ class RequestMonitor:
                 'generated_at': timestamp(self.wall_clock()), 'log_capacity': self.capacity,
                 'retained_requests': stored['retained_entries'], 'evicted_requests': stored['evicted_entries'],
                 'cached_requests': stored['cache_entries'], 'log_status': {key: stored[key] for key in
-                    ('buffered_entries', 'flush_interval_seconds', 'last_flush_at', 'error', 'ignored_lines')}}
+                    ('buffered_entries', 'buffered_bytes', 'buffer_capacity', 'buffer_byte_capacity', 'dropped_entries',
+                     'read_error', 'flush_interval_seconds', 'last_flush_at', 'error', 'ignored_lines')}}
 
     def activity(self, limit=100, exclude_monitoring=False):
         with self.lock:
@@ -228,7 +273,7 @@ class RequestMonitor:
             since=since, until=until)
         with self.lock:
             return self._metadata() | {'requests': [entry['data'] for entry in result['entries']],
-                'next_before': result['next_before'],
+                'next_before': result['next_before'], 'partial': result['partial'],
                 'exclude_monitoring': exclude_monitoring}
 
     def histogram(self, interval='minute', buckets=None, exclude_monitoring=False):

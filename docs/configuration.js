@@ -1,14 +1,11 @@
 /* One revision per edit. Provider and operator credentials stay in this form. */
-import {speechModelKey} from './tts.js';
+import {button, ollamaModelKey} from './ui/common.js';
 
-export function mountConfiguration({panel, root, node, api, view}) {
-  const audio = {'stt-configuration': 'stt', 'tts-configuration': 'tts'}[view];
-  const path = root + '/configuration' + (audio ? '/' + audio : '');
+export function mountConfiguration({panel, root, node, api}) {
+  const path = root + '/configuration';
   const form = node('form', undefined, {'data-ui': 'fleet-editor'});
-  const serviceName = {stt: 'Transcription', tts: 'Synthesis'}[audio] || 'Chat';
-  const groups = audio ? ['models'] : ['small', 'smart'];
-  const states = audio ? [['off', 'Off'], ['on', 'On']] : [['unused', 'Not used'], ['small', 'small'], ['smart', 'smart']];
-  const legacyNote = node('p', 'Built-in transcription is active. Adding an endpoint or route switches transcription to the managed pool.');
+  const groups = ['small', 'smart'];
+  const states = [['unused', 'Not used'], ['small', 'small'], ['smart', 'smart']];
   const feedback = node('output', undefined, {role: 'status', 'aria-live': 'polite'});
   const operator = input('password', 'SUSI API key', {autocomplete: 'off'});
   const assignments = node('div', undefined, {class: 'chat-assignments', role: 'region',
@@ -28,11 +25,6 @@ export function mountConfiguration({panel, root, node, api, view}) {
     wrapper.append(field);
     return {wrapper, field};
   }
-  function button(label, handler) {
-    const control = node('button', label, {type: 'button'});
-    control.addEventListener('click', handler);
-    return control;
-  }
   function choice(label, choices, selected) {
     const wrapper = node('label', label), field = node('select');
     for (const [value, text] of choices) field.append(node('option', text, {value}));
@@ -46,7 +38,7 @@ export function mountConfiguration({panel, root, node, api, view}) {
   }
   function endpointFields(entry = {}) {
     const provider = choice('Provider', [['ollama', 'Ollama'], ['openai', 'OpenAI-compatible']],
-      entry.provider || (audio === 'stt' ? 'openai' : 'ollama'));
+      entry.provider || 'ollama');
     const url = input('text', 'API base URL', {required: '', placeholder: 'http://inference-server:8000/v1', maxlength: '2048'});
     function setProviderDefault() {
       url.field.defaultValue = provider.field.value === 'ollama'
@@ -114,7 +106,7 @@ export function mountConfiguration({panel, root, node, api, view}) {
     else if (replacement) endpoints[index] = replacement;
     else endpoints.splice(index, 1);
     const payload = {revision: current.revision, endpoints};
-    if (!audio) payload.rankings = current.rankings;
+    payload.rankings = current.rankings;
     for (const group of groups) {
       payload[group] = current[group].map(route => {
         if (!route.endpoints?.includes(oldUrl)) return route;
@@ -147,11 +139,7 @@ export function mountConfiguration({panel, root, node, api, view}) {
     const legend = node('legend', route ? 'Edit model route' : 'New model route');
     const name = input('text', 'Provider model ID', {required: '', maxlength: '256', placeholder: 'Model ID from the provider'});
     name.field.value = route?.name ?? '';
-    const group = audio ? null : choice('Chat assignment', states.slice(1), route?.group || 'small');
-    const rank = audio ? input('number', 'Ranking', {step: 'any'}) : null;
-    if (rank) rank.field.value = route?.ranking ?? 0;
-    const voice = audio === 'tts' ? input('text', 'Default voice', {maxlength: '256', required: ''}) : null;
-    if (voice) voice.field.value = route?.voice ?? 'default';
+    const group = choice('Chat assignment', states.slice(1), route?.group || 'small');
     const scope = choice('Eligible endpoints', [['all', 'All matching endpoints'], ['selected', 'Choose endpoints']],
       route?.targets ? 'selected' : 'all');
     const targets = node('div', undefined, {class: 'fleet-targets'});
@@ -178,35 +166,30 @@ export function mountConfiguration({panel, root, node, api, view}) {
     }
     updateTargets();
     let timer;
-    const active = {route, origin, box, rank, updateTargets, flushText() { if (timer) commit(); }};
+    const active = {route, origin, box, updateTargets, flushText() { if (timer) commit(); }};
     editor = active;
     function commit() {
       clearTimeout(timer);
       timer = null;
       if (editor !== active) return;
-      const id = name.field.value.trim(), alias = group?.field.value || 'on';
-      const ranking = rank ? Number(rank.field.value) : undefined;
-      const defaultVoice = voice?.field.value.trim();
+      const id = name.field.value.trim(), alias = group.field.value;
       const selected = scope.field.value === 'all' ? null : new Set(providers.filter(p => checked.get(p).checked));
       const sameTargets = selected === null ? route?.targets === null : route?.targets?.size === selected.size &&
         [...selected].every(p => route.targets.has(p));
       let problem = '';
       if (!id || /[\s\x00-\x1f\x7f]/.test(id)) problem = 'Enter a model ID without spaces.';
-      else if (rank?.field.validity.badInput) problem = 'Enter a numeric ranking.';
-      else if (voice && !defaultVoice) problem = 'Enter a default voice.';
-      else if (!audio && routes.some(r => r !== route && r.group === alias && r.name.toLowerCase() === id.toLowerCase())) {
+      else if (routes.some(r => r !== route && r.group === alias && r.name.toLowerCase() === id.toLowerCase())) {
         problem = 'This route already exists. Edit its eligible endpoints in the table.';
-      } else if (!audio && (route?.name !== id || route.group !== alias || !sameTargets)) {
+      } else if (route?.name !== id || route.group !== alias || !sameTargets) {
         const hasOllama = endpoints => [...(endpoints ?? providers)].some(p => p.entry.provider === 'ollama');
         const conflict = routes.some(r => r !== route && r.group !== alias && (r.targets === null || r.targets.size) &&
-          (r.name.toLowerCase() === id.toLowerCase() || (speechModelKey(r.name) === speechModelKey(id) &&
+          (r.name.toLowerCase() === id.toLowerCase() || (ollamaModelKey(r.name) === ollamaModelKey(id) &&
           (hasOllama(selected) || hasOllama(r.targets)))));
         if (conflict && (selected === null || selected.size)) problem = 'Clear the other assignment for this model first.';
       }
       error.textContent = problem;
       name.field.setAttribute('aria-invalid', String(Boolean(problem)));
-      if (problem || (route?.name === id && route.group === alias && sameTargets &&
-          (!audio || ranking === route.ranking) && (!voice || route.voice === defaultVoice))) return;
+      if (problem || (route?.name === id && route.group === alias && sameTargets)) return;
       if (!route) {
         route = {};
         routes.push(route);
@@ -217,8 +200,6 @@ export function mountConfiguration({panel, root, node, api, view}) {
         rankings.set(id.toLowerCase(), rankings.get(route.name.toLowerCase()));
       }
       Object.assign(route, {name: id, group: alias, targets: selected, fromInventory: false});
-      if (rank) route.ranking = ranking;
-      if (voice) route.voice = defaultVoice;
       routesChanged();
     }
     function close() {
@@ -233,22 +214,15 @@ export function mountConfiguration({panel, root, node, api, view}) {
       clearTimeout(timer);
       timer = setTimeout(commit, 300);
     }
-    for (const field of [name.field, voice?.field].filter(Boolean)) {
-      field.addEventListener('input', scheduleText);
-      field.addEventListener('change', scheduleText);
-      field.addEventListener('keydown', e => {
-        if (e.key === 'Enter') { e.preventDefault(); commit(); }
-      });
-    }
-    rank?.field.addEventListener('input', commit);
+    name.field.addEventListener('input', scheduleText);
+    name.field.addEventListener('change', scheduleText);
+    name.field.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); commit(); }
+    });
     scope.field.addEventListener('change', () => { targets.hidden = scope.field.value === 'all'; });
     box.addEventListener('change', e => { if (e.target.type !== 'text' && name.field.value.trim()) commit(); });
     actions.append(button('Close', () => { if (name.field.value.trim()) commit(); close(); }), remove);
-    box.append(legend, name.wrapper);
-    if (group) box.append(group.wrapper);
-    if (rank) box.append(rank.wrapper);
-    if (voice) box.append(voice.wrapper);
-    box.append(scope.wrapper, targets, error, actions);
+    box.append(legend, name.wrapper, group.wrapper, scope.wrapper, targets, error, actions);
     drawAssignments();
     name.field.focus();
   }
@@ -259,18 +233,16 @@ export function mountConfiguration({panel, root, node, api, view}) {
     for (const route of [...routes]) {
       if (key(route.name) !== key(name)) continue;
       if (route.group === group) {
-        if (!destination || applies(route, target) || (audio && route.targets?.size === 0)) destination = route;
+        if (!destination || applies(route, target)) destination = route;
       } else if (applies(route, target)) {
         if (route.targets === null) route.targets = new Set(providers);
         route.targets.delete(target);
-        if (!audio && route.fromInventory && !route.targets.size) routes.splice(routes.indexOf(route), 1);
+        if (route.fromInventory && !route.targets.size) routes.splice(routes.indexOf(route), 1);
       }
     }
     if (group !== states[0][0]) {
       if (!destination) {
         destination = {name, group, targets: new Set(), fromInventory: true};
-        if (audio) destination.ranking = 0;
-        if (audio === 'tts') destination.voice = 'default';
         routes.push(destination);
       }
       destination.targets?.add(target);
@@ -295,7 +267,7 @@ export function mountConfiguration({panel, root, node, api, view}) {
 
   function bindChatRankings(editingField) {
     // An Ollama inventory can advertise a :latest tag for a route configured without it.
-    const ollamaNames = new Set(tableRanks.filter(row => row.provider === 'ollama').map(row => speechModelKey(row.name)));
+    const ollamaNames = new Set(tableRanks.filter(row => row.provider === 'ollama').map(row => ollamaModelKey(row.name)));
     for (const tagged of ollamaNames) {
       if (!tagged.endsWith(':latest')) continue;
       const bare = tagged.slice(0, -7);
@@ -306,7 +278,7 @@ export function mountConfiguration({panel, root, node, api, view}) {
 
     const groups = new Map();
     for (const {name, field} of tableRanks) {
-      const literal = name.toLowerCase(), tagged = speechModelKey(name);
+      const literal = name.toLowerCase(), tagged = ollamaModelKey(name);
       const key = ollamaNames.has(tagged) ? tagged : literal;
       if (!groups.has(key)) groups.set(key, {names: new Set(), inputs: []});
       const group = groups.get(key);
@@ -314,7 +286,7 @@ export function mountConfiguration({panel, root, node, api, view}) {
       group.inputs.push(field);
     }
     for (const route of routes) {
-      const literal = route.name.toLowerCase(), tagged = speechModelKey(route.name);
+      const literal = route.name.toLowerCase(), tagged = ollamaModelKey(route.name);
       groups.get(ollamaNames.has(tagged) ? tagged : literal)?.names.add(literal);
     }
     for (const [key, {names, inputs}] of groups) {
@@ -342,17 +314,13 @@ export function mountConfiguration({panel, root, node, api, view}) {
   function drawAssignments() {
     if (!form.contains(assignments)) return;
     tableRanks = [];
-    const table = node('table', undefined, {'aria-label': serviceName + ' model assignments'});
+    const table = node('table', undefined, {'aria-label': 'Chat model assignments'});
     const add = button('Add model route', () => openRoute());
     add.className = 'route-add';
     table.createCaption().append(add);
     const header = table.createTHead().insertRow();
-    function appendRouteColumns(row, assignment, ranking) {
-      if (audio) row.append(ranking, assignment);
-      else row.append(assignment, ranking);
-    }
     header.append(node('th', 'API endpoint', {scope: 'col'}), node('th', 'Provider model', {scope: 'col'}));
-    appendRouteColumns(header, node('th', audio ? 'Routing' : 'Chat assignment', {scope: 'col', class: 'assignment-column'}),
+    header.append(node('th', 'Chat assignment', {scope: 'col', class: 'assignment-column'}),
       node('th', 'Ranking', {scope: 'col', class: 'ranking-column'}));
     const focused = document.activeElement;
     const focusedGroup = focused?.closest('[role=radiogroup]')?.ariaLabel;
@@ -360,19 +328,19 @@ export function mountConfiguration({panel, root, node, api, view}) {
     let editorAnchor;
     function routeActions(cell, row, matches, origin) {
       for (const route of matches) {
-        const title = audio ? route.voice || route.name : route.group + ' · ' + route.name;
+        const title = route.group + ' · ' + route.name;
         const edit = button(matches.length > 1 ? 'Edit ' + title : 'Edit route',
           () => openRoute(route, origin));
         edit.className = 'route-edit';
         edit.route = route;
-        edit.title = 'Edit ' + (audio ? serviceName.toLowerCase() : route.group) + ' route for ' + route.name;
+        edit.title = 'Edit ' + route.group + ' route for ' + route.name;
         edit.setAttribute('aria-label', edit.title);
         if (editor?.origin != null && editor.route === route && (!editorAnchor || editor.origin === origin)) editorAnchor = row;
         if (focused?.route === route && focused.closest('tbody')?.dataset.endpoint === row.parentNode.dataset.endpoint) refocus = edit;
         cell.append(edit);
       }
     }
-    function rankingCell(name, provider, location, matches) {
+    function rankingCell(name, provider, location) {
       const rank = input('number', '', {step: 'any', 'aria-label': 'Ranking for ' + name + ' at ' + location});
       if (focused?.type === 'number' && focused.ariaLabel === rank.field.ariaLabel) {
         rank.field.replaceWith(focused);
@@ -380,19 +348,7 @@ export function mountConfiguration({panel, root, node, api, view}) {
       }
       rank.wrapper.className = 'chat-ranking';
       rank.wrapper.prepend(node('span', 'Ranking'));
-      if (audio) {
-        const route = matches.length === 1 ? matches[0] : null;
-        rank.field.disabled = !route;
-        if (rank.field !== focused) rank.field.value = route?.ranking ?? '';
-        rank.field.oninput = () => {
-          if (!route || rank.field.validity.badInput) return;
-          route.ranking = Number(rank.field.value);
-          if (editor?.route === route) editor.rank.field.value = route.ranking;
-          for (const peer of tableRanks) if (peer.route === route && peer.field !== rank.field) peer.field.value = rank.field.value;
-          autosave();
-        };
-        tableRanks.push({route, field: rank.field});
-      } else tableRanks.push({name, provider, field: rank.field});
+      tableRanks.push({name, provider, field: rank.field});
       const cell = node('td');
       cell.append(rank.wrapper);
       return cell;
@@ -402,7 +358,7 @@ export function mountConfiguration({panel, root, node, api, view}) {
     for (const target of providers) {
       const {url, provider} = target.read();
       const advertised = inventory.get(url);
-      const key = provider === 'ollama' ? speechModelKey : name => name.toLowerCase();
+      const key = provider === 'ollama' ? ollamaModelKey : name => name.toLowerCase();
       const names = new Map();
       for (const name of advertised || []) {
         if (!names.has(key(name))) names.set(key(name), {name, available: true, matches: []});
@@ -443,11 +399,9 @@ export function mountConfiguration({panel, root, node, api, view}) {
         routeActions(model, tr, matches, target);
         const groups = new Set(matches.map(route => route.group));
         const choices = node('div', undefined, {class: 'chat-choices', role: 'radiogroup', 'aria-label': name + ' at ' + url});
-        if (!audio) {
-          const modelKey = speechModelKey(name);
-          if (!rowsByModel.has(modelKey)) rowsByModel.set(modelKey, []);
-          rowsByModel.get(modelKey).push({name: name.toLowerCase(), url, provider, groups, choices});
-        }
+        const modelKey = ollamaModelKey(name);
+        if (!rowsByModel.has(modelKey)) rowsByModel.set(modelKey, []);
+        rowsByModel.get(modelKey).push({name: name.toLowerCase(), url, provider, groups, choices});
         const conflict = groups.size > 1 ? node('small', 'Currently assigned to both groups. Choose one to replace them.') : null;
         const radioName = 'assignment-' + ++radioId;
         for (const [value, label] of states) {
@@ -463,7 +417,7 @@ export function mountConfiguration({panel, root, node, api, view}) {
         const cell = node('td', undefined, {class: 'chat-assignment-cell'});
         cell.append(choices);
         if (conflict) cell.append(conflict);
-        appendRouteColumns(tr, cell, rankingCell(name, provider, url, matches));
+        tr.append(cell, rankingCell(name, provider, url));
       }
       if (!names.size) {
         const tr = body.insertRow();
@@ -479,8 +433,8 @@ export function mountConfiguration({panel, root, node, api, view}) {
       const model = node('th', route.name, {scope: 'row'});
       row.append(model);
       routeActions(model, row, [route], location);
-      const assignment = node('td', audio ? (route.targets ? 'Off' : 'On') : route.group);
-      appendRouteColumns(row, assignment, rankingCell(route.name, '', location + ' (' + route.group + ')', [route]));
+      const assignment = node('td', route.group);
+      row.append(assignment, rankingCell(route.name, '', location + ' (' + route.group + ')'));
     }
     if (!providers.length && !routes.length) {
       const cell = table.createTBody().insertRow().insertCell();
@@ -503,10 +457,8 @@ export function mountConfiguration({panel, root, node, api, view}) {
       cell.append(editor.box);
       if (editingField) refocus = editingField;
     }
-    if (!audio) {
-      for (const peers of rowsByModel.values()) updateGroupChoices(peers);
-      bindChatRankings(refocus);
-    }
+    for (const peers of rowsByModel.values()) updateGroupChoices(peers);
+    bindChatRankings(refocus);
     assignments.replaceChildren(table);
     refocus?.focus({preventScroll: true});
   }
@@ -519,7 +471,7 @@ export function mountConfiguration({panel, root, node, api, view}) {
     if (!providers.length) return;
     let next;
     try {
-      const fleet = await api('/monitoring/' + (audio || 'endpoints'));
+      const fleet = await api('/monitoring/endpoints');
       next = new Map(fleet.endpoints.map(e => [e.url, e.inventory]));
     } catch {
       next = new Map();
@@ -564,18 +516,16 @@ export function mountConfiguration({panel, root, node, api, view}) {
     rankings = new Map(Object.entries(snapshot.rankings || {}));
     editor = null;
     providers = current.endpoints.map(configuredProvider);
-    routes = groups.flatMap(group => current[group].map(({name, endpoints, ranking, voice, realtime_voices}) => ({
-      name, group: audio ? 'on' : group, ranking, voice, realtime_voices,
+    routes = groups.flatMap(group => current[group].map(({name, endpoints}) => ({
+      name, group,
       targets: endpoints == null ? null : new Set(providers.filter(p => endpoints.includes(p.entry.url))),
     })));
     const toolbar = node('div', undefined, {class: 'chat-assignment-heading'});
     const actions = node('div', undefined, {class: 'endpoint-actions'});
-    actions.append(node('a', 'Monitor endpoints', {href: audio ? audio + '-monitoring.html' : 'models.html'}), refreshModels);
-    toolbar.append(node('h2', audio ? serviceName + ' models' : 'Model assignments'), actions);
-    const hint = audio ? 'Turn on the models this service can use. Changes save automatically and apply to new requests.'
-      : 'Changes save automatically. Use Edit route to change the model ID, group, or eligible endpoints for the whole route.';
-    legacyNote.hidden = audio !== 'stt' || !current.legacy;
-    form.replaceChildren(toolbar, node('p', hint), legacyNote, feedback, assignments);
+    actions.append(node('a', 'Monitor endpoints', {href: 'models.html'}), refreshModels);
+    toolbar.append(node('h2', 'Model assignments'), actions);
+    const hint = 'Changes save automatically. Use Edit route to change the model ID, group, or eligible endpoints for the whole route.';
+    form.replaceChildren(toolbar, node('p', hint), feedback, assignments);
     operator.wrapper.hidden = !current.requires_key;
     if (!endpointForm.firstElementChild || (editingUrl && !current.endpoints.some(e => e.url === editingUrl))) editEndpoint();
     panel.replaceChildren(operator.wrapper, endpointForm, endpointFeedback, form);
@@ -601,16 +551,11 @@ export function mountConfiguration({panel, root, node, api, view}) {
   function changes() {
     const result = {revision: current.revision, endpoints: providers.map(p => p.read())};
     for (const key of groups) result[key] = [];
-    if (!audio) result.rankings = Object.fromEntries(rankings);
+    result.rankings = Object.fromEntries(rankings);
     for (const route of routes) {
       const model = {name: route.name};
       if (route.targets !== null) model.endpoints = Array.from(route.targets, target => target.entry.url);
-      if (audio) model.ranking = route.ranking;
-      if (audio === 'tts') {
-        model.voice = route.voice;
-        if (route.realtime_voices) model.realtime_voices = route.realtime_voices;
-      }
-      result[audio ? 'models' : route.group].push(model);
+      result[route.group].push(model);
     }
     return result;
   }
@@ -625,7 +570,6 @@ export function mountConfiguration({panel, root, node, api, view}) {
       error.code = value.code;
       throw error;
     }
-    if (!value.legacy) legacyNote.hidden = true;
     return value;
   }
   function saveError(error, output, retry) {

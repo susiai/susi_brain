@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>__TITLE__ · SUSI Brain</title>
+  <link rel="icon" type="image/svg+xml" href="__PREFIX__/ui-assets/favicon.svg">
+  <link rel="stylesheet" href="__PREFIX__/ui.css">
+  <script src="__PREFIX__/ui.js" type="module"></script>
+</head>
+<body id="compute-page" data-owner="compute" data-view="__VIEW__" data-prefix="__PREFIX__">
+  <a href="#panel" id="skip-navigation">Skip to workspace</a>
+__NAVIGATION__
+  <header>
+    <h1 id="view-title">__TITLE__</h1>
+    <button id="refresh" type="button" hidden>Refresh</button>
+  </header>
+__CONTENT__
+  <footer>
+    <output id="status" role="status" aria-live="polite"></output>
+  </footer>
+  <noscript>This interface requires JavaScript. The API remains available at <a href="__PREFIX__/docs">Swagger</a>.</noscript>
+</body>
+</html>

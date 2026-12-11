@@ -1,203 +1,272 @@
-"""Ollama WAV synthesis through the shared authenticated HTTP pool and routing."""
+"""Generate speech with local synthesis engines managed by Brain."""
 
 import asyncio
-import json
-import unicodedata
+import logging
+import os
+import platform
+import subprocess
+from contextlib import asynccontextmanager
 
-import httpx
 from fastapi import Body, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
+from ..performance import MovingAverage
+from ..readiness import InferenceResult
+from .readiness import model_readiness
+from .catalogue import MAX_INPUT_CHARACTERS, RESPONSE_FORMATS, SynthesisRoute
+from .chatterbox import ChatterboxEngine, RUNTIME_MESSAGE
+from .models import CHATTERBOX_MODEL, DEFAULT_MODEL_ALIAS, DEFAULT_VOICE_ALIASES, POCKET_LANGUAGE_CODES, POCKET_VOICES, ChatterboxLanguage
+from .piper import THORSTEN_HIGH, PiperFiles
+from .worker import SAMPLE_RATE, WAV_HEADER, SynthesisWorker, WorkerBusyTimeout
+from .bundles import PocketBundles, load_bundle
+from ..shared.devices import stream_on_device, torch_candidates
 from ..shared.http.errors import ServiceError
-from ..shared.observability.correlation import outbound_headers
-from ..config import MODEL_ALIASES
-from ..routing import audio_target, endpoint_id
-from ..shared.http.upstream import bounded_body, proxy_error, MAX_MODELS_BYTES, provider_error
-from .local_ollama import LocalOllamaModel, local_error_detail
-from .wav import wav_header, wav_duration, MAX_WAV_HEADER, UNKNOWN_SIZE
+from ..shared.http.upstream import proxy_error
 
-MAX_AUDIO_BYTES = 32 * 1024 * 1024
-WAV_TYPES = {'audio/wav', 'audio/x-wav', 'audio/wave', 'audio/vnd.wave', 'application/octet-stream'}
+logger = logging.getLogger(__name__)
 
 
-def voice_key(value):
-    return ''.join(c for c in unicodedata.normalize('NFD', value).casefold() if not unicodedata.combining(c))
+def load_pocket(language):
+    from pocket_tts import TTSModel
+    return TTSModel.load_model(language=language)
 
 
-class WaveStream(StreamingResponse):
-    """Forward bounded audio bytes; a broken stream ends instead of appending JSON."""
+class PocketEngine:
+    def __init__(self, bundles):
+        self.bundles = bundles
+        self.device = None
+        self.folder = None
+        self.language = None
+        self.model = None
+        self.states = {}
 
-    def __init__(self, upstream, iterator, prefix, info, connection):
-        self.upstream, self.iterator, self.prefix, self.info = upstream, iterator, prefix, info
-        self.connection = connection
-        super().__init__(self.chunks(), status_code=upstream.status_code, media_type='audio/wav', headers={
-            'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no',
-            'X-Content-Type-Options': 'nosniff',
-        })
+    def prepare(self, voice, device):
+        language = POCKET_VOICES[voice]
+        folder = self.bundles.locate(language)
+        if self.language != language or self.folder != folder or self.device != device:
+            self.model = self.language = None
+            self.states.clear()
+            model = load_bundle(folder, language) if folder else load_pocket(language)
+            if device == 'cpu' and platform.system() == 'Darwin' and platform.machine() == 'arm64':
+                # Pocket sets one intra-op thread at import. Its decoder has a separate thread.
+                import torch
+                torch.set_num_threads(min(4, os.cpu_count() or 1))
+            if device != 'cpu':
+                model.to(device)
+            if model.sample_rate != SAMPLE_RATE:
+                raise ValueError('Expected Pocket TTS audio at 24 kHz.')
+            self.model, self.language, self.folder, self.device = model, language, folder, device
+            logger.info('Loaded Pocket TTS %s on %s', language, device)
+        if voice not in self.states:
+            source = folder / 'voices' / (voice + '.safetensors') if folder else voice
+            if folder and not source.is_file():
+                raise ServiceError(503, 'voice_unavailable', f'The installed {language} bundle is missing the {voice} voice embedding.')
+            self.states[voice] = self.model.get_state_for_audio_prompt(source)
 
-    async def chunks(self):
-        size = len(self.prefix)
-        yield self.prefix
-        async for chunk in self.iterator:
-            size += len(chunk)
-            if size > MAX_AUDIO_BYTES:
-                raise ValueError('The upstream audio stream exceeds its size limit.')
-            yield chunk
-        wav_duration(self.info, size)
+    def generate(self, text, voice, stop):
+        current = self.device if POCKET_VOICES[voice] == self.language else None
+        # Pocket 4.0.1 runs its generator and decoder on separate threads. On MPS
+        # they can abort inside the Metal driver before Python can retry on CPU.
+        devices = [device for device in torch_candidates(current) if device != 'mps']
+        yield from stream_on_device(devices, lambda device: self._generate(text, voice, stop, device))
 
-    async def aclose(self):
+    def _generate(self, text, voice, stop, device):
         try:
-            await self.upstream.aclose()
-        finally:
-            self.connection.release()
+            self.prepare(voice, device)
+        except ServiceError:
+            raise
+        except Exception as exc:
+            logger.exception('Could not prepare Pocket TTS voice %s', voice)
+            raise ServiceError(503, 'voice_unavailable',
+                               'Could not load the Pocket TTS weights or voice. Check the server model cache and download access.') from exc
+        try:
+            stream = self.model.generate_audio_stream(self.states[voice], text, stop=stop)
+            try:
+                for chunk in stream:
+                    if stop.is_set():
+                        continue
+                    pcm = chunk.detach().cpu().numpy().clip(-1, 1)
+                    data = (pcm * 32767).round().astype('<i2').tobytes()
+                    if data:
+                        yield data
+            except GeneratorExit:
+                # Pocket joins its decoder at the end of iteration. Drain ready
+                # frames after cancellation before the next request uses the model.
+                stop.set()
+                for _ in stream:
+                    pass
+                raise
+        except ServiceError:
+            raise
+        except Exception as exc:
+            logger.exception('Pocket TTS generation failed')
+            raise ServiceError(500, 'synthesis_failed', 'Pocket TTS could not finish generating speech.') from exc
+
+
+class AudioStream(StreamingResponse):
+    """Own the model lease even if the client disconnects before the first send."""
+
+    def __init__(self, lease, chunks, output):
+        self.lease = lease
+        async def body():
+            if output == 'wav':
+                yield WAV_HEADER
+            async for chunk in chunks:
+                yield chunk
+        super().__init__(body(), media_type='audio/wav' if output == 'wav' else 'audio/pcm',
+                         headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
 
     async def __call__(self, scope, receive, send):
         try:
             await super().__call__(scope, receive, send)
-        finally:
-            await self.aclose()
+        except BaseException as exc:
+            await self.lease.__aexit__(type(exc), exc, exc.__traceback__)
+            raise
+        else:
+            await self.lease.__aexit__(None, None, None)
 
 
 class SpeechSynthesis:
-    def __init__(self, chat):
-        self.chat, self.settings, self.routing = chat, chat.settings, chat.routing
-        self.local_model = LocalOllamaModel()
+    def __init__(self, app, directory):
+        self.app = app
+        self.inference_results = {}
+        self.performance = {}
+        data_path = app.state.settings.data_path
+        self.bundles = PocketBundles(directory / 'pocket-models', data_path)
+        self.piper_files = PiperFiles(directory / 'piper-models', data_path)
+        self.chatterbox = ChatterboxEngine(directory / 'chatterbox-voices', data_path)
+        self.chatterbox_worker = SynthesisWorker(CHATTERBOX_MODEL, directory, data_path)
+        self.pocket_worker = SynthesisWorker('pocket-tts', directory, data_path)
+        self.piper_worker = SynthesisWorker('piper', directory, data_path)
 
-    async def describe(self, endpoint, model):
-        """Read only Ollama's bounded /api/show metadata, preserving a deployment prefix."""
-        if not endpoint.url.endswith('/v1'):
-            raise ServiceError(503, 'speech_metadata_unavailable', 'Ollama requires an API base ending in /v1.')
-        try:
-            async def read():
-                async with self.chat.client.stream('POST', endpoint.url[:-3] + '/api/show',
-                        json={'model': model}, headers={**outbound_headers(), **endpoint.authorization_headers()},
-                        timeout=self.settings.model_probe_timeout_seconds) as response:
-                    if response.status_code == 404:
-                        raise ServiceError(503, 'speech_model_missing', f'Ollama could not find speech model {model}.')
-                    if response.status_code != 200:
-                        raise ServiceError(503, 'speech_metadata_unavailable',
-                                           f'Ollama /api/show returned HTTP {response.status_code}.')
-                    value = json.loads(await bounded_body(response, MAX_MODELS_BYTES))
-                    if not isinstance(value, dict) or not isinstance(value.get('capabilities'), list):
-                        raise ValueError()
-                    if 'speech' not in value['capabilities']:
-                        raise ServiceError(503, 'not_speech_model', 'The model does not advertise speech synthesis.')
-                    voices = value.get('voices', ['default'])
-                    if (not isinstance(voices, list) or len(voices) > 1024 or any(not isinstance(voice, str)
-                            or not voice.strip() or len(voice) > 256
-                            or any(ord(c) < 32 or ord(c) == 127 for c in voice) for voice in voices)):
-                        raise ValueError()
-                    return {'voices': list(dict.fromkeys(['default', *voices])), 'formats': ['wav'],
-                            'sample_rate': 24000, 'channels': 1, 'sample_width': 2}
-            return await asyncio.wait_for(read(), self.settings.model_probe_timeout_seconds)
-        except (httpx.TimeoutException, TimeoutError):
-            raise ServiceError(503, 'speech_metadata_timeout', 'Ollama timed out reading the speech model metadata.') from None
-        except httpx.HTTPError:
-            raise ServiceError(503, 'speech_metadata_unavailable', 'Could not connect to Ollama to read the speech model metadata.') from None
-        except (ValueError, RecursionError):
-            raise ServiceError(503, 'speech_metadata_invalid', 'Ollama returned invalid speech model metadata.') from None
+    async def close(self):
+        await asyncio.gather(self.pocket_worker.close(), self.piper_worker.close(), self.chatterbox_worker.close())
 
-    async def supports_voice(self, endpoint, model, voice):
+    @property
+    def settings(self):
+        return self.app.state.settings
+
+    def _route(self, model, config):
+        if model == 'pocket-tts':
+            voices, languages, voice_languages, missing = {}, {}, {}, set()
+            for voice in config.voices:
+                language = POCKET_VOICES[voice]
+                folder = self.bundles.locate(language)
+                if folder and not (folder / 'voices' / (voice + '.safetensors')).is_file():
+                    missing.add(voice)
+                    continue
+                code = POCKET_LANGUAGE_CODES[language]
+                voices[voice] = voice
+                languages[code] = language.title()
+                voice_languages[voice] = code
+            return SynthesisRoute(
+                id=model, name='Pocket TTS', engine='pocket-tts', worker=self.pocket_worker, voices=voices,
+                default_voice=config.default_voice, languages=languages, language_mode='voice',
+                default_language=voice_languages.get(config.default_voice), voice_languages=voice_languages,
+                loaded=self.pocket_worker.resident is not None, loaded_language=POCKET_LANGUAGE_CODES.get(self.pocket_worker.resident),
+                missing_voices=missing)
+        if model == CHATTERBOX_MODEL:
+            return SynthesisRoute(
+                id=model, name='Chatterbox Multilingual', engine=CHATTERBOX_MODEL, worker=self.chatterbox_worker,
+                voices={v: 'Built-in voice' if v == 'builtin' else v for v in self.chatterbox.voices()},
+                default_voice=config.chatterbox_voice, languages={lang.value: lang.name for lang in ChatterboxLanguage},
+                language_mode='request', default_language=config.chatterbox_language.value,
+                loaded=self.chatterbox_worker.resident is not None)
+        name = model.removeprefix('piper/')
+        info = self.piper_files.info(name)
+        if info is None:
+            return None
+        return SynthesisRoute(
+            id=model, name='Piper · Thorsten High' if name == THORSTEN_HIGH else name,
+            engine='piper', worker=self.piper_worker, voices=info.speakers,
+            default_voice=str(config.piper_models[name]), languages={info.language: info.language},
+            language_mode='fixed', default_language=info.language, loaded=self.piper_worker.resident == name)
+
+    def catalogue(self, endpoints):
+        config = self.settings.tts
+        if not config.enabled:
+            return []
+        return [self.model_card(route, endpoints) for model in config.model_ids()
+                if (route := self._route(model, config)) and route.voices]
+
+    def model_card(self, route, endpoints):
+        return route.card(self.settings.tts.default_model, endpoints, model_readiness(self, route.id, route))
+
+    def configured_route(self, model):
+        config = self.settings.tts
+        if not config.enabled:
+            raise ServiceError(503, 'speech_unavailable', 'Local speech synthesis is disabled.')
+        if model == DEFAULT_MODEL_ALIAS:
+            model = config.default_model
+        if model not in config.model_ids():
+            raise ServiceError(400, 'invalid_model', 'Choose a model from the speech synthesis catalogue.')
+        route = self._route(model, config)
+        if route is None:
+            raise ServiceError(503, 'model_unavailable', 'The selected model files are missing or invalid.')
+        return route
+
+    def route(self, model):
+        route = self.configured_route(model)
+        if route.id == CHATTERBOX_MODEL and not self.chatterbox.runtime_installed():
+            raise ServiceError(503, 'chatterbox_unavailable', RUNTIME_MESSAGE)
+        return route
+
+    @asynccontextmanager
+    async def open(self, state, model, text, requested, language=None):
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_INPUT_CHARACTERS:
+            raise ServiceError(400, 'invalid_input', 'Provide 1–4096 characters of text.')
+        config = self.settings.tts
+        route = self.route(model)
+        worker, selection, target = route.resolve(requested, language)
+        state.compute_target = {'group': 'speech', 'model': target}
+        is_default_voice = (requested is None or requested in (*DEFAULT_VOICE_ALIASES, route.default_voice)) and (
+            language is None or language == route.default_language)
+        def measured(rate):
+            self.performance.setdefault(route.id, MovingAverage()).observe(rate)
+
         try:
-            description = await self.describe(endpoint, model)
-        except ServiceError:
-            return False
-        return any(voice_key(name) == voice_key(voice) for name in description['voices'])
+            async with worker.stream(text, selection, self.settings.speech_timeout_seconds, on_complete=measured) as chunks:
+                async def observe():
+                    audible = False
+                    async for chunk in chunks:
+                        if is_default_voice and not audible:
+                            audible = chunk.count(0) < len(chunk)
+                        yield chunk
+                    if is_default_voice and self.settings.tts is config:
+                        result = InferenceResult(success=True) if audible else InferenceResult(
+                            success=False, code='silent_audio', detail='Synthesis produced only silent audio.')
+                        self.inference_results[route.id] = (result, worker.process)
+                yield observe()
+        except WorkerBusyTimeout:
+            raise
+        except ServiceError as exc:
+            if is_default_voice and exc.status >= 500 and self.settings.tts is config:
+                self.inference_results[route.id] = (InferenceResult(success=False, code=exc.code, detail=exc.detail), None)
+            raise
 
     async def post(self, request: Request, data: dict | None = Body(default=None)):
-        return await self.synthesize(request.state, data)
-
-    async def synthesize(self, state, data, *, realtime=False):
         data = data or {}
-        if data.get('model') not in MODEL_ALIASES:
-            return proxy_error(400, 'invalid_model', 'Choose model small or smart.')
-        settings, routing = self.settings, self.routing
-        routes = settings.active_audio_models('tts')
-        if not routes:
-            return proxy_error(503, 'speech_unavailable', 'No synthesis model is enabled.')
-        if not isinstance(data.get('input'), str) or not data['input'].strip() or len(data['input']) > 4096:
-            return proxy_error(400, 'invalid_input', 'Provide nonempty input of at most 4096 characters.')
-        voice = data.get('voice')
-        if 'voice' in data and (not isinstance(voice, str) or not voice.strip() or len(voice) > 256
-                or any(ord(c) < 32 or ord(c) == 127 for c in voice)):
-            return proxy_error(400, 'invalid_voice', 'Provide a nonempty voice name of at most 256 characters.')
-        if (set(data) - {'model', 'input', 'voice', 'response_format', 'speed', 'stream_format'}
-                or data.get('response_format', 'wav') != 'wav'
+        legacy = request.scope['route'].path == '/api/v1/compute/speech'
+        output = data.get('response_format', 'wav' if legacy else RESPONSE_FORMATS[0])
+        if (set(data) - {'model', 'input', 'voice', 'response_format', 'speed', 'stream_format', 'language'}
+                or output not in (('wav',) if legacy else RESPONSE_FORMATS)
                 or type(data.get('speed', 1)) not in (int, float) or data.get('speed', 1) != 1
                 or data.get('stream_format', 'audio') != 'audio'):
-            return proxy_error(400, 'unsupported_speech_option', 'Only WAV, speed 1 and stream_format audio are supported.')
-        if self.chat.client is None:
-            return proxy_error(503, 'speech_unavailable', 'The speech transport has not started.')
-        automatic = settings.automatic_local_speech
-        if automatic:
-            endpoint, = settings.audio_endpoints('tts')
-            route, = routes
-            try:
-                description = await self.local_model.prepare(self.chat, endpoint, self.describe)
-            except ServiceError as exc:
-                return proxy_error(exc.status, exc.code, f'Preparing {route.name} at {endpoint.url}: {exc.detail}')
-            if not self.settings.automatic_local_speech:
-                return proxy_error(503, 'speech_configuration_changed', 'TTS settings changed during model preparation. Retry with the new configuration.')
-            selected = route.voice if voice is None or realtime and voice == 'marin' else voice
-            if not any(voice_key(selected) == voice_key(name) for name in description['voices']):
-                return proxy_error(400, 'invalid_voice', f'The local model {route.name} does not offer that voice.')
-            target = routing.select_audio('tts', [(endpoint, route.name, route.ranking, selected)])
-        else:
-            target = await audio_target(self.chat, settings, routing, 'tts', routes, voice=voice, realtime=realtime, verify_voice=self.supports_voice)
-        if target is None:
-            return proxy_error(503, 'speech_unavailable', 'No configured endpoint offers the requested speech route.')
-        endpoint, model, voice, connection = target
-        state.compute_target = {'group': data['model'], 'model': model, 'endpoint_id': endpoint_id(endpoint)}
-        upstream = None
+            return proxy_error(400, 'unsupported_speech_option', 'Unsupported output format, speed or streaming option.')
         try:
-            payload = {**data, 'model': model, 'voice': voice, 'response_format': 'wav'}
-            if settings.tts is None or endpoint.provider == 'ollama':
-                payload['stream_format'] = 'audio'
-            else:
-                payload.pop('stream_format', None)
-            upstream = await self.chat.client.send(self.chat.client.build_request('POST', endpoint.url + '/audio/speech',
-                json=payload,
-                headers={**outbound_headers(), **endpoint.authorization_headers(), 'Accept': 'audio/wav'},
-                timeout=self.settings.speech_timeout_seconds), stream=True)
-            if 300 <= upstream.status_code < 400:
-                return proxy_error(502, 'upstream_redirect', 'The selected speech server returned a redirect.')
-            if not upstream.is_success:
-                if automatic:
-                    detail = await local_error_detail(upstream)
-                    return proxy_error(upstream.status_code, 'local_speech_failed', f'Local Ollama could not synthesize with {model}: {detail}')
-                return provider_error(upstream)
-            if upstream.headers.get('content-type', '').split(';', 1)[0].strip().lower() not in WAV_TYPES:
-                raise ValueError('Expected audio.')
-            iterator, prefix, info = upstream.aiter_bytes(), bytearray(), None
-            # Validate the header and wait for real PCM before committing the HTTP success.
-            async def first_audio():
-                nonlocal info
-                async for chunk in iterator:
-                    prefix.extend(chunk)
-                    if len(prefix) > MAX_AUDIO_BYTES:
-                        raise ValueError('Audio exceeds its size limit.')
-                    info = wav_header(prefix)
-                    if info is not None and info['data_size'] != UNKNOWN_SIZE and info['offset'] + info['data_size'] > MAX_AUDIO_BYTES:
-                        raise ValueError('Declared audio exceeds its size limit.')
-                    if info is not None and len(prefix) >= info['offset'] + info['bytes_per_frame']:
-                        return
-                    if len(prefix) > MAX_WAV_HEADER:
-                        raise ValueError('Invalid WAV header.')
-                raise ValueError('Empty audio.')
-            await asyncio.wait_for(first_audio(), self.settings.speech_timeout_seconds)
-            response = WaveStream(upstream, iterator, bytes(prefix), info, connection)
-            upstream = connection = None
-            return response
-        except (httpx.TimeoutException, asyncio.TimeoutError):
-            return proxy_error(504, 'upstream_timeout', 'The selected speech server timed out.')
-        except httpx.HTTPError:
-            return proxy_error(502, 'upstream_unavailable', 'The selected speech server could not complete the request.')
-        except (ValueError, RecursionError):
-            return proxy_error(502, 'invalid_upstream_audio', 'The speech server returned invalid or oversized WAV audio.')
-        finally:
-            try:
-                if upstream is not None:
-                    await upstream.aclose()
-            finally:
-                if connection is not None:
-                    connection.release()
+            lease = self.open(request.state, data.get('model'), data.get('input'), data.get('voice'), data.get('language'))
+            if output != 'mp3':
+                return AudioStream(lease, await lease.__aenter__(), output)
+            async with lease as chunks:
+                pcm = bytearray()
+                async for chunk in chunks:
+                    pcm.extend(chunk)
+            result = await asyncio.to_thread(subprocess.run, [
+                'ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 's16le', '-ar', str(SAMPLE_RATE),
+                '-ac', '1', '-i', 'pipe:0', '-codec:a', 'libmp3lame', '-f', 'mp3', 'pipe:1',
+            ], input=pcm, capture_output=True, check=True, timeout=self.settings.speech_timeout_seconds)
+            return Response(result.stdout, media_type='audio/mpeg', headers={'Cache-Control': 'no-store'})
+        except ServiceError as exc:
+            return proxy_error(exc.status, exc.code, exc.detail)
+        except (OSError, subprocess.SubprocessError):
+            return proxy_error(503, 'encoding_failed', 'FFmpeg could not encode the generated speech as MP3.')

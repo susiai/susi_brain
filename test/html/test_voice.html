@@ -16,17 +16,24 @@
     </style>
 </head>
 <body>
-    <button id="startBtn">Start Recording</button>
+    <button id="startBtn" disabled>Start Recording</button>
     <span id="recordingIndicator" class="hidden">RECORDING</span>
     <br><br>
     <select id="modelSelect">
-        <option selected>small</option>
-        <option>smart</option>
     </select>
     <br><br>
     <textarea id="resultBox" cols="50" rows="10"></textarea>
 
     <script>
+fetch("http://127.0.0.1:8042/api/v1/compute/stt/models")
+    .then(response => response.json())
+    .then(({data}) => {
+        for (const {id} of data) document.getElementById("modelSelect").add(new Option(id, id));
+        document.getElementById("startBtn").disabled = !data.length;
+        if (!data.length) document.getElementById("resultBox").value = "Load a transcription model in Brain.";
+    })
+    .catch(() => { document.getElementById("resultBox").value = "Cannot read transcription models."; });
+
 let audioContext = new (window.AudioContext || window.webkitAudioContext)();
 let analyser = audioContext.createAnalyser();
 let silence_threshold = 0.01;

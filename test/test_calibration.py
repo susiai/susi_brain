@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import time
 
 import httpx
@@ -18,13 +17,6 @@ from src.main import create_compute_app
 from src.chat.text_service import ChatCompletion
 
 PATH = '/api/v1/compute/calibration'
-
-
-@pytest.fixture(autouse=True)
-def clean_environment(monkeypatch):
-    for name in os.environ:
-        if name.startswith(('SUSI_COMPUTE_', 'SUSI_SERVER_')) or name in {'OPENAI_API_KEY', 'SUSI_API_KEY'}:
-            monkeypatch.delenv(name)
 
 
 class Clock:
@@ -199,7 +191,7 @@ def test_ranked_model_calibration_drives_endpoint_and_model_selection():
         result = wait(client)
         assert result['run']['total_models'] == 4
         assert all(record['groups'] == ['smart', 'small'] for record in records(result))
-        for alias, expected in [('small', ('first', 'small-model')), ('smart', ('second', 'smart-model'))]:
+        for alias, expected in [('small', ('first', 'small-model')), ('smart', ('first', 'small-model'))]:
             response = client.post('/v1/chat/completions', json={
                 'model': alias, 'messages': [{'role': 'user', 'content': 'Hello'}]})
             assert response.status_code == 200

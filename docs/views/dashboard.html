@@ -1,0 +1,38 @@
+  <main id="panel" class="workload" tabindex="-1">
+    <dl class="workload-kpis" aria-label="Current activity">
+      <div><dt>Active HTTP requests</dt><dd id="work-active">—</dd></div>
+      <div><dt>Realtime speech sessions</dt><dd id="work-sockets">—</dd></div>
+      <div><dt>Model reservations</dt><dd id="work-models">—</dd></div>
+      <div><dt>Calibration phase</dt><dd id="work-calibration">—</dd></div>
+    </dl>
+    <div class="workload-plots">
+      <section class="workload-card" aria-labelledby="traffic-heading">
+        <header><h2 id="traffic-heading">HTTP traffic</h2>
+          <select id="work-window" aria-label="Traffic time window">
+            <option value="minute">Last 30 minutes</option>
+            <option value="ten_minutes">Last 6 hours</option>
+            <option value="hour">Last 24 hours</option>
+          </select>
+        </header>
+        <p id="work-traffic-summary">Loading request history…</p>
+        <div id="work-chart"></div>
+        <div id="work-legend"></div>
+        <small>UTC · Monitoring requests excluded</small>
+      </section>
+      <section class="workload-card workload-host" aria-labelledby="host-heading">
+        <header><h2 id="host-heading">Host utilization</h2></header>
+        <div id="work-resources"></div>
+        <p id="work-updated">Waiting for host measurements…</p>
+      </section>
+    </div>
+    <section class="workload-card" aria-labelledby="areas-heading">
+      <header><h2 id="areas-heading">Activity by function</h2><small id="work-start"></small></header>
+      <div class="workload-table-wrap">
+        <table class="workload-table">
+          <caption class="workload-caption">HTTP requests since process startup. Failed requests are included in finished.</caption>
+          <thead><tr><th scope="col">Function</th><th scope="col">Active</th><th scope="col">Finished</th><th scope="col">Failed</th></tr></thead>
+          <tbody id="work-areas"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>

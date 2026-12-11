@@ -9,7 +9,7 @@
     "endpoints": ["127.0.0.1:11434", "127.0.0.1:8080"],
     "smart": [{"name": "your-smart-model", "ranking": 90}, {"name": "your-smart-fallback-model", "ranking": 70}],
     "small": [{"name": "your-small-model", "ranking": 30}],
-    "speech": [{"name": "phonon", "voice": "default"}],
+    "tts": {"enabled": true, "voices": ["juergen", "alba", "anna"], "default_voice": "juergen"},
     "model_probe_timeout_seconds": 3,
     "chat_timeout_seconds": 120,
     "speech_timeout_seconds": 120,

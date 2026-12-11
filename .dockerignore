@@ -1,15 +1,17 @@
-.git
+# Only the wheel build inputs and installed-package check enter the build context.
+**
+!README.md
+!pyproject.toml
+!requirements.txt
+!src/
+!src/**
+!docs/
+!docs/**
+!scripts/
+scripts/*
+!scripts/check_install.py
 **/.DS_Store
-.venv
 **/__pycache__
 **/*.py[cod]
 **/*.egg-info
 **/logs
-.pytest_cache
-build
-dist
-data
-space
-test
-tests
-/config.json

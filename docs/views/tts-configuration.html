@@ -1,0 +1,93 @@
+  <main id="layout">
+    <article id="panel" tabindex="-1" aria-labelledby="view-title">
+      <form id="pocket-form">
+        <fieldset id="pocket-fields" aria-label="Speech synthesis settings" disabled>
+          <section class="synthesis-service" aria-labelledby="synthesis-service-title">
+            <h2 id="synthesis-service-title">Service settings</h2>
+            <label class="synthesis-toggle"><input id="pocket-enabled" type="checkbox"> Enable text-to-speech service</label>
+            <div class="synthesis-controls">
+              <label>Default model for <code>tts-1</code><select id="synthesis-default"></select></label>
+              <label id="pocket-auth" hidden>SUSI operator key<input id="pocket-key" type="password" autocomplete="off"></label>
+            </div>
+          </section>
+
+          <h2 id="synthesis-models-title">Synthesis models</h2>
+          <p>Ordered by estimated throughput on Apple Silicon, fastest first.</p>
+          <section class="synthesis-model" aria-labelledby="piper-title">
+            <header><h3 id="piper-title">Piper</h3></header>
+            <div id="piper-models"></div>
+          </section>
+
+          <section class="synthesis-model" aria-labelledby="pocket-title">
+            <header><h3 id="pocket-title">Pocket TTS</h3>
+              <label class="synthesis-toggle"><input id="pocket-active" type="checkbox" aria-label="Serve model Pocket TTS"> Serve model</label>
+            </header>
+            <div id="pocket-options" hidden>
+              <label>Default voice<select id="pocket-default"></select></label>
+              <details>
+                <summary>Served voices <span id="pocket-voice-count"></span></summary>
+                <fieldset id="pocket-voices" aria-label="Served Pocket TTS voices"></fieldset>
+              </details>
+            </div>
+          </section>
+
+          <section class="synthesis-model" aria-labelledby="chatterbox-title">
+            <header><h3 id="chatterbox-title">Chatterbox Multilingual</h3>
+              <label class="synthesis-toggle"><input id="chatterbox-enabled" type="checkbox" aria-label="Serve model Chatterbox Multilingual"> Serve model</label>
+            </header>
+            <details id="chatterbox-missing" hidden>
+              <summary>Python runtime missing · repair the Brain installation</summary>
+              <p>Run <code>.venv/bin/python -m pip install -r requirements.txt -e .</code> from the Brain checkout and restart Brain.</p>
+            </details>
+            <div id="chatterbox-options" hidden>
+              <div class="synthesis-controls">
+                <label>Default language<select id="chatterbox-language"></select></label>
+                <label>Default voice<select id="chatterbox-voice"></select></label>
+              </div>
+              <details><summary>Add a reference voice</summary>
+                <p>Place a reference WAV in <code>chatterbox-voices/</code> beside <code>config.json</code> and refresh this page.</p>
+              </details>
+            </div>
+          </section>
+        </fieldset>
+        <button id="pocket-save" type="submit" disabled>Save synthesis settings</button>
+      </form>
+      <section aria-labelledby="readiness-title">
+        <h2 id="readiness-title">Saved model readiness</h2>
+        <p id="tts-default-readiness"></p>
+        <button id="tts-check" type="button" disabled>Test saved default voice</button>
+        <div id="tts-readiness" aria-live="polite"></div>
+      </section>
+      <h2>Install model files</h2>
+      <details>
+        <summary>Install Pocket TTS weights</summary>
+        <form id="pocket-install">
+          <label>Bundle language<select id="pocket-language"></select></label>
+          <label>Pocket TTS ZIP<input id="pocket-bundle" type="file" accept=".zip" required></label>
+          <p>Include model.safetensors, tokenizer.json and a matching voices/&lt;name&gt;.safetensors for each voice you want to serve. Maximum 1 GiB.</p>
+          <button type="submit" id="install-submit" disabled>Install language bundle</button>
+          <p id="installed-languages"></p>
+        </form>
+      </details>
+      <details>
+        <summary>Install a Piper model</summary>
+        <form id="piper-install">
+          <label>ONNX weights<input id="piper-file" type="file" accept=".onnx" required></label>
+          <label>Matching configuration<input id="piper-config" type="file" accept=".json" required></label>
+          <p>Choose the .onnx and .onnx.json files for the same voice, then enable it above. <a href="https://huggingface.co/rhasspy/piper-voices/tree/main/de/de_DE">German Piper voices</a></p>
+          <button type="submit" id="piper-submit" disabled>Install Piper model</button>
+        </form>
+      </details>
+      <form id="pocket-preview">
+        <h2>Preview a saved voice</h2>
+        <label>Model<select id="preview-model"></select></label>
+        <p id="preview-runtime" role="status" hidden></p>
+        <label>Voice or speaker<select id="preview-voice"></select></label>
+        <label id="preview-language-label" hidden>Language<select id="preview-language"></select></label>
+        <label>Text<textarea id="preview-text" rows="2" maxlength="4096" required>Guten Morgen! Willkommen bei SUSI.</textarea></label>
+        <button id="preview-submit" type="submit" disabled>Generate preview</button>
+        <audio id="preview-player" controls hidden></audio>
+      </form>
+      <p><code>POST /v1/audio/speech</code> · <a href="tts.html">Open speech playground</a></p>
+    </article>
+  </main>

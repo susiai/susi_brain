@@ -1,0 +1,29 @@
+  <main id="layout">
+    <article id="panel" tabindex="-1" aria-label="Application terminal history">
+      <form class="overview-filters" id="terminal-filters">
+        <label>Show<select id="terminal-severity">
+          <option value="all">All output</option><option value="errors">Errors and critical</option>
+          <option value="warnings">Warnings only</option>
+        </select></label>
+        <label>From (local time)<input type="datetime-local" step="1" id="terminal-from"></label>
+        <label>Until (local time)<input type="datetime-local" step="1" id="terminal-until"></label>
+        <button type="submit">Apply time range</button>
+        <button id="terminal-hour" type="button">Last hour</button>
+        <button id="terminal-day" type="button">Last 24 hours</button>
+        <button id="terminal-reset" type="button">Clear time range</button>
+      </form>
+      <details id="terminal-auth"><summary>Operator access</summary>
+        <form id="terminal-login" class="overview-filters">
+          <label>SUSI bearer key<input id="terminal-key" type="password" autocomplete="off"></label>
+          <button type="submit">Open terminal log</button>
+        </form>
+      </details>
+      <p id="terminal-summary" aria-live="polite"></p>
+      <div data-ui="table-scroll" tabindex="0" aria-label="Terminal output in chronological order">
+        <table><thead><tr><th>Local time</th><th>Level</th><th>Stream</th><th>Message</th></tr></thead>
+          <tbody id="terminal-rows"></tbody></table>
+      </div>
+      <button id="terminal-older" type="button" disabled>Older</button>
+      <button id="terminal-newer" type="button" disabled>Newer</button>
+    </article>
+  </main>

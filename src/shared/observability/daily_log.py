@@ -11,10 +11,20 @@ import stat
 import time
 from collections import deque
 from datetime import UTC, datetime
+from itertools import groupby
 from pathlib import Path
 from threading import Event, Lock, RLock, Thread, current_thread
 
 MAX_LINE_BYTES = 64 * 1024
+MAX_PENDING_ENTRIES = 4096
+MAX_PENDING_BYTES = 8 * 1024 * 1024
+CLOSE_TIMEOUT = 5
+STARTUP_TIMEOUT = 5
+logger = logging.getLogger(__name__)
+
+
+class WriterBusy(RuntimeError):
+    """Another process owns this archive."""
 
 
 def utc(value):
@@ -25,24 +35,32 @@ class BufferedDailyLog:
     """Call log(data); this class owns buffering, rotation, flushing and search.
 
     A directory has one writer, protected by a lifetime advisory lock. Files are
-    named by the UTC day at flush time, even when buffered events predate midnight.
-    Normal writes happen every 60 seconds; close() also drains the final batch.
+    named by the UTC day at flush time by default. event_day groups rows by their own UTC date.
+    Flushes run periodically and at half capacity. Shutdown waits a bounded time.
     directory=None provides a bounded in-memory store for isolated callers.
     """
 
     def __init__(self, directory, *, prefix='log', capacity=10000, flush_interval=60,
-                 clock=None, sequence_field=None, validate=None, on_restore=None):
+                 clock=None, sequence_field=None, validate=None, on_restore=None, background_restore=False, event_day=False):
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', prefix) or capacity < 1 or flush_interval <= 0:
             raise ValueError('Invalid daily log configuration.')
         self.directory = Path(directory) if directory is not None else None
         self.prefix, self.capacity, self.flush_interval = prefix, capacity, flush_interval
         self.clock = clock or time.time
+        self.background_restore = background_restore
+        self.event_day = event_day
         self.sequence_field, self.validate, self.on_restore = sequence_field, validate, on_restore
         self.lock, self.flush_lock, self.stop_event = RLock(), Lock(), Event()
+        self.wake = Event()
         self.cache, self.pending = deque(maxlen=capacity), deque()
         self.sequence = self.total = self.ignored_lines = 0
+        self.pending_bytes = self.dropped = 0
+        self.cache_only = deque()  # Dropped archive writes still visible in the recent cache.
+        self.archive_ready = self.read_failed = False
+        self.restored_through = {}
         self.files = {}
-        self.started = self.closed = self.closing = self.retry = False
+        self.started = self.closed = self.closing = False
+        self.interrupted = None
         self.thread = self.lock_fd = None
         self.last_flush_at = self.last_error = None
 
@@ -53,9 +71,12 @@ class BufferedDailyLog:
 
     def _open(self, path, flags, mode=0o600):
         fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError('A daily log file must be a regular file.')
+        except BaseException:
             os.close(fd)
-            raise OSError('A daily log file must be a regular file.')
+            raise
         return fd
 
     def _parse(self, line):
@@ -113,58 +134,161 @@ class BufferedDailyLog:
                 if entry is not None:
                     yield entry
 
+    def _restore_archive(self):
+        if self.lock_fd is None:
+            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = self._open(self.directory / ('.' + self.prefix + '.lock'), os.O_RDWR | os.O_CREAT)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                raise WriterBusy('The daily log directory already has an active writer.') from None
+            except BaseException:
+                os.close(fd)
+                raise
+            self.lock_fd = fd
+
+        latest, files = [], {}
+        total = ignored = 0
+        for path in self._paths():
+            maximum = 0
+            for entry in self._forward(path):
+                if entry is None or entry['sequence'] <= maximum:
+                    ignored += 1
+                    continue
+                maximum = entry['sequence']
+                total += 1
+                item = (maximum, total, entry)
+                if len(latest) < self.capacity:
+                    heapq.heappush(latest, item)
+                elif maximum > latest[0][0]:
+                    heapq.heapreplace(latest, item)
+                # A read error can interrupt replay halfway through this file.
+                if self.on_restore and maximum > self.restored_through.get(path, 0):
+                    self.on_restore(entry['data'])
+                    self.restored_through[path] = maximum
+            files[path] = maximum
+        with self.lock:
+            maximum = max(files.values(), default=0)
+            if self.total:
+                # RAM-only cursors issued before we could inspect the archive
+                # usually exceed its IDs. Reconcile a collision before publishing.
+                shift = max(0, maximum - (self.sequence - self.total))
+                if shift:
+                    self._shift_local_sequences(shift)
+            else:
+                self.sequence = maximum
+            self.total += total
+            recent = [item[2] for item in sorted(latest)]
+            available = self.capacity - len(self.cache)
+            if available:
+                self.cache.extendleft(reversed(recent[-available:]))
+            self.files, self.ignored_lines = files, ignored
+            self.archive_ready, self.last_error = True, None
+            self.restored_through.clear()
+
+    def _shift_local_sequences(self, shift):
+        def shifted(entry):
+            number = entry['sequence'] + shift
+            data = entry['data']
+            if self.sequence_field:
+                data = {**data, self.sequence_field: number}
+            return {**entry, 'sequence': number, 'data': data}
+
+        self.cache = deque((shifted(entry) for entry in self.cache), maxlen=self.capacity)
+        cache_ids = {entry['sequence'] for entry in self.cache}
+        cache_only = {number + shift for number in self.cache_only}
+        pending, self.pending = self.pending, deque()
+        self.pending_bytes = 0
+        for entry, _ in pending:
+            updated = shifted(entry)
+            if not self._enqueue(updated, self._encode(updated)) and updated['sequence'] in cache_ids:
+                cache_only.add(updated['sequence'])
+        self.cache_only = deque(sorted(cache_only))
+        self.sequence += shift
+
     def start(self):
+        restored = None
         with self.lock:
             if self.closed or self.closing:
                 raise RuntimeError('The daily log is closed.')
             if self.started:
                 return
             if self.directory is not None:
-                self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-                fd = self._open(self.directory / ('.' + self.prefix + '.lock'), os.O_RDWR | os.O_CREAT)
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    os.close(fd)
-                    raise RuntimeError('The daily log directory already has an active writer.') from None
-                self.lock_fd = fd
-                try:
-                    latest = []
-                    for path in self._paths():
-                        maximum = 0
-                        for entry in self._forward(path):
-                            if entry is None or entry['sequence'] <= maximum:
-                                self.ignored_lines += 1
-                                continue
-                            maximum = entry['sequence']
-                            self.sequence = max(self.sequence, maximum)
-                            self.total += 1
-                            # The serial tie breaker tolerates manually duplicated IDs.
-                            item = (maximum, self.total, entry)
-                            if len(latest) < self.capacity:
-                                heapq.heappush(latest, item)
-                            elif maximum > latest[0][0]:
-                                heapq.heapreplace(latest, item)
-                            if self.on_restore is not None:
-                                self.on_restore(entry['data'])
-                        self.files[path] = maximum
-                    self.cache.extend(item[2] for item in sorted(latest))
-                except BaseException:
-                    os.close(fd)
-                    self.lock_fd = None
-                    raise
+                if self.background_restore:
+                    restored = Event()
+                else:
+                    try:
+                        self._restore_archive()
+                    except OSError:
+                        logger.warning('Daily log archive unavailable. Recording in memory until retry.')
+                    except BaseException:
+                        self._release_writer()
+                        raise
+                if not self.archive_ready:
+                    self.sequence = max(0, int(self.clock() * 1_000_000))
+                    self.last_error = 'archive_unavailable'
             self.started = True
             if self.directory is not None:
                 atexit.register(self.close)
-                self.thread = Thread(target=self._run, name='daily-log-' + self.prefix, daemon=True)
+                self.thread = Thread(target=self._run, args=(restored,), name='daily-log-' + self.prefix, daemon=True)
                 self.thread.start()
+        if restored is not None and not restored.wait(STARTUP_TIMEOUT):
+            logger.warning('Daily log restore still in progress. Serving with in-memory history.')
 
-    def _run(self):
-        while not self.stop_event.wait(self.flush_interval):
+    def _release_writer(self):
+        if self.lock_fd is not None:
+            fd, self.lock_fd = self.lock_fd, None
+            try:
+                os.close(fd)
+            except OSError:
+                logger.warning('Daily log writer lock could not be closed cleanly.')
+
+    def _run(self, restored):
+        try:
+            if restored is not None:
+                try:
+                    self.flush()
+                except (OSError, WriterBusy):
+                    logger.warning('Daily log archive unavailable. Recording in memory until retry.')
+                finally:
+                    restored.set()
+            while not self.stop_event.is_set():
+                # Once a write fails, traffic must not accelerate disk retries.
+                trigger = self.stop_event if self.last_error else self.wake
+                trigger.wait(self.flush_interval)
+                self.wake.clear()
+                if self.stop_event.is_set():
+                    break
+                try:
+                    self.flush()
+                except (OSError, WriterBusy):
+                    logger.warning('Daily log archive unavailable. The next flush will retry.')
             try:
                 self.flush()
-            except OSError:
-                logging.getLogger(__name__).error('Daily log flush failed; buffered entries retained.')
+            except (OSError, WriterBusy):
+                logger.error('Final daily log flush failed with %d entries unconfirmed.', len(self.pending))
+        finally:
+            with self.lock:
+                self._release_writer()
+                self.closed = True
+
+    @staticmethod
+    def _encode(entry):
+        return (json.dumps(entry, ensure_ascii=False, allow_nan=False, separators=(',', ':')) + '\n').encode()
+
+    def _enqueue(self, entry, encoded):
+        size = len(encoded)
+        if (len(self.pending) >= MAX_PENDING_ENTRIES or size > MAX_LINE_BYTES
+                or self.pending_bytes + size > MAX_PENDING_BYTES):
+            self.dropped += 1
+            return False
+        self.pending.append((entry, encoded))
+        self.pending_bytes += size
+        if self.last_error is None and (len(self.pending) * 2 >= MAX_PENDING_ENTRIES
+                                        or self.pending_bytes * 2 >= MAX_PENDING_BYTES):
+            self.wake.set()
+        return True
 
     def log(self, data, *, at=None):
         """Queue a JSON object/string; optional at is its event time in epoch seconds."""
@@ -178,14 +302,16 @@ class BufferedDailyLog:
             if self.sequence_field is not None:
                 data[self.sequence_field] = sequence
             entry = {'sequence': sequence, 'timestamp': utc(self.clock() if at is None else at), 'data': data}
-            encoded = (json.dumps(entry, ensure_ascii=False, allow_nan=False, separators=(',', ':')) + '\n').encode()
+            encoded = self._encode(entry)
             if len(encoded) > MAX_LINE_BYTES or self._parse(encoded) is None:
                 raise ValueError('A log entry must be valid JSON and fit within 64 KiB.')
             self.sequence = sequence
             self.total += 1
+            if len(self.cache) == self.capacity and self.cache_only and self.cache[0]['sequence'] == self.cache_only[0]:
+                self.cache_only.popleft()
             self.cache.append(entry)
-            if self.directory is not None:
-                self.pending.append((entry, encoded))
+            if self.directory is not None and not self._enqueue(entry, encoded):
+                self.cache_only.append(sequence)
             return sequence
 
     def _append(self, path, payload):
@@ -207,51 +333,60 @@ class BufferedDailyLog:
             os.close(fd)
 
     def flush(self):
-        """Append the pending batch to today's file, preserving the queue on error."""
+        """Append pending batches to their daily files, preserving the queue on error."""
         if self.directory is None:
             return
         with self.flush_lock:
-            with self.lock:
-                batch = list(self.pending)
-            if not batch:
+            if self.closed or not self.started or (self.closing and current_thread() is not self.thread):
                 return
-            path = self.directory / (self.prefix + '-' + datetime.fromtimestamp(self.clock(), UTC).date().isoformat() + '.jsonl')
+            if not self.archive_ready:
+                self._restore_archive()
+            with self.lock:
+                count = len(self.pending)
             try:
-                found = set()
-                if self.retry:
-                    # A failed append/fsync may already have written complete lines.
-                    # Recovery reads only; matching IDs are not appended a second time.
-                    wanted = {entry['sequence'] for entry, _ in batch}
-                    for existing in self._paths():
-                        maximum = 0
-                        matched = False
-                        for entry in self._forward(existing):
-                            if entry is not None:
-                                maximum = max(maximum, entry['sequence'])
-                                if entry['sequence'] in wanted:
-                                    found.add(entry['sequence'])
-                                    matched = True
-                        if matched:
-                            fd = self._open(existing, os.O_RDWR)
-                            try:
-                                os.fsync(fd)
-                            finally:
-                                os.close(fd)
+                if self.interrupted:
+                    path, size = self.interrupted
+                    self._write_batch(path, size, reconcile=True)
+                    count -= size
+                if count:
+                    if self.event_day:
                         with self.lock:
-                            self.files[existing] = maximum
-                payload = b''.join(encoded for entry, encoded in batch if entry['sequence'] not in found)
-                if payload:
-                    self._append(path, payload)
-                with self.lock:
-                    if payload:
-                        self.files[path] = max(self.files.get(path, 0), batch[-1][0]['sequence'])
-                    for _ in batch:
-                        self.pending.popleft()
-                    self.last_flush_at, self.last_error, self.retry = utc(self.clock()), None, False
+                            days = [entry['timestamp'][:10] for entry, _ in self.pending][:count]
+                        for day, group in groupby(days):
+                            self._write_batch(self.directory / f'{self.prefix}-{day}.jsonl', sum(1 for _ in group))
+                    else:
+                        day = datetime.fromtimestamp(self.clock(), UTC).date().isoformat()
+                        self._write_batch(self.directory / f'{self.prefix}-{day}.jsonl', count)
             except OSError:
                 with self.lock:
-                    self.last_error, self.retry = 'append_failed', True
+                    self.last_error = 'append_failed'
                 raise
+
+    def _write_batch(self, path, count, *, reconcile=False):
+        with self.lock:
+            batch = list(self.pending)[:count]
+        self.interrupted = (path, count)
+        found = set()
+        if reconcile:
+            # Only the interrupted file can contain unconfirmed rows. This also
+            # works when a retry crosses midnight. Re-sync even a complete batch.
+            first = batch[0][0]['sequence']
+            try:
+                for entry in self._reverse(path):
+                    if entry['sequence'] < first:
+                        break
+                    if entry['sequence'] <= batch[-1][0]['sequence']:
+                        found.add(entry['sequence'])
+            except FileNotFoundError:
+                pass
+        self._append(path, b''.join(encoded for entry, encoded in batch if entry['sequence'] not in found))
+        with self.lock:
+            for _ in batch:
+                _, encoded = self.pending.popleft()
+                self.pending_bytes -= len(encoded)
+            self.files[path] = batch[-1][0]['sequence']
+            self.last_flush_at, self.last_error = utc(self.clock()), None
+            self.interrupted = None
 
     def search(self, *, limit=100, before=None, query=None, filters=None, exclude=None, since=None, until=None):
         """Search disk plus RAM, newest sequence first, with a stable exclusive cursor.
@@ -267,6 +402,7 @@ class BufferedDailyLog:
         with self.lock:
             cache, pending = list(self.cache), list(self.pending)
             files, upper, total = self.files.copy(), self.sequence, self.total
+            partial = self.directory is not None and not self.archive_ready
         query = query.casefold() if query else None
 
         def matches(entry):
@@ -302,48 +438,60 @@ class BufferedDailyLog:
                     return
                 found[key] = entry
 
+            for entry in rows:
+                offer(entry)
             for entry, _ in pending:
                 if matches(entry):
                     offer(entry)
+            failed = attempted = False
             for path, maximum in sorted(files.items(), key=lambda item: item[1], reverse=True):
                 if len(best) > limit and maximum < best[0]:
                     break
-                for entry in self._reverse(path):
-                    if len(best) > limit and entry['sequence'] < best[0]:
-                        break
-                    if matches(entry):
-                        offer(entry)
+                attempted = True
+                try:
+                    for entry in self._reverse(path):
+                        if len(best) > limit and entry['sequence'] < best[0]:
+                            break
+                        if matches(entry):
+                            offer(entry)
+                except OSError:
+                    failed = True
+            partial |= failed
+            if attempted:
+                with self.lock:
+                    self.read_failed = failed
             rows = [found[key] for key in sorted(found, reverse=True)]
         page = rows[:limit]
-        return {'entries': json.loads(json.dumps(page)),
+        return {'entries': json.loads(json.dumps(page)), 'partial': partial,
                 'next_before': page[-1]['sequence'] if len(rows) > limit else None}
 
     def metadata(self):
         with self.lock:
             durable = self.directory is not None
-            return {'storage': 'daily-jsonl' if durable else 'process-local', 'cache_entries': len(self.cache),
-                    'retained_entries': self.total if durable else len(self.cache),
-                    'evicted_entries': 0 if durable else max(0, self.total - len(self.cache)),
-                    'buffered_entries': len(self.pending), 'flush_interval_seconds': self.flush_interval,
-                    'last_flush_at': self.last_flush_at, 'error': self.last_error, 'ignored_lines': self.ignored_lines}
+            evicted = self.dropped - len(self.cache_only) if durable else self.total - len(self.cache)
+            return {'storage': 'daily-jsonl' if self.archive_ready else 'process-local', 'cache_entries': len(self.cache),
+                    'retained_entries': self.total - evicted, 'evicted_entries': evicted,
+                    'buffered_entries': len(self.pending), 'buffered_bytes': self.pending_bytes,
+                    'dropped_entries': self.dropped, 'read_error': self.read_failed,
+                    'buffer_capacity': MAX_PENDING_ENTRIES, 'buffer_byte_capacity': MAX_PENDING_BYTES,
+                    'flush_interval_seconds': self.flush_interval, 'last_flush_at': self.last_flush_at,
+                    'error': self.last_error, 'ignored_lines': self.ignored_lines}
 
     def close(self):
         with self.lock:
             if self.closed or self.closing:
                 return
             self.closing = True
-        self.stop_event.set()
-        if self.thread is not None and self.thread is not current_thread():
-            self.thread.join()
-        try:
-            self.flush()
-        finally:
-            with self.lock:
+            self.stop_event.set()
+            self.wake.set()
+            atexit.unregister(self.close)
+            if self.thread is None:
                 self.closed = True
-                atexit.unregister(self.close)
-                if self.lock_fd is not None:
-                    os.close(self.lock_fd)
-                    self.lock_fd = None
+                return
+        if self.thread is not current_thread():
+            self.thread.join(CLOSE_TIMEOUT)
+            if self.thread.is_alive():
+                logger.error('Timed out waiting for the final daily log flush.')
 
     def __enter__(self):
         self.start()

@@ -1,0 +1,23 @@
+  <main id="layout">
+    <article id="panel" tabindex="-1" aria-labelledby="view-title">
+      <h2>Whisper and other transcription models</h2>
+      <p><code id="stt-catalogue">GET /api/v1/compute/stt/models</code> · <a href="speech.html">Try transcription</a></p>
+      <label id="operator-label" hidden>SUSI operator key<input id="operator-key" type="password" autocomplete="off"></label>
+      <div id="whisper-selection" data-ui="fleet-editor">
+        <fieldset disabled>
+          <legend>Load or unload a model</legend>
+          <div id="stt-options"></div>
+        </fieldset>
+        <p>Brain restores saved models on startup. Loaded models accept requests. A successful transcription verifies readiness.</p>
+        <p id="stt-live-message" role="status"></p>
+      </div>
+      <form id="whisper-install" data-ui="fleet-editor">
+        <fieldset disabled>
+          <legend>Install local weights</legend>
+          <label>Whisper checkpoint (.pt) or Vosk model (.zip)<input id="whisper-file" type="file" accept=".pt,.zip" required></label>
+          <button type="submit">Install weights</button>
+        </fieldset>
+        <p>Upload trusted weights up to 4 GiB, then click Load beside the installed model. Vosk archives use their filename as the model directory name.</p>
+      </form>
+    </article>
+  </main>

@@ -97,10 +97,11 @@ def test_proxy_metadata_uses_selected_target_and_exact_incoming_utf8_body_not_he
     with TestClient(app, root_path='/proxy') as client:
         response = client.post('/proxy/v1/chat/completions', content=raw, headers={'Content-Type': 'application/json'})
         assert response.status_code == 200
-        first, middle, last, usage = payloads(response.content)
-        assert all(event['model'] == 'smart' for event in (first, middle, last, usage))
+        first, middle, last = payloads(response.content)
+        assert b'"usage"' not in response.content
+        assert all(event['model'] == 'smart' for event in (first, middle, last))
         assert all(key not in response.text for key in METADATA)
-        assert received[0]['model'] == 'MÖDEL' and 'stream_options' not in received[0]
+        assert received[0]['model'] == 'MÖDEL' and received[0]['stream_options'] == {'include_usage': True}
         assert 'endpoint-secret' not in response.text and ':8443' not in response.text
         assert 'x-compute-target' not in response.headers
         log = client.get('/proxy/api/v1/compute/monitoring/chat-requests').json()['requests'][0]

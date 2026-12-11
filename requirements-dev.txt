@@ -1,6 +1,0 @@
-# Used exclusively by the pyproject.toml dev extra.
-pytest>=8,<10
-PyYAML>=6,<7
-openapi-spec-validator>=0.7,<1
-jsonschema>=4,<5
-build>=1,<2

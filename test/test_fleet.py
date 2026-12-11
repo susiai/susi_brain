@@ -5,6 +5,7 @@ import json
 import stat
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from src.config import ComputeSettings
@@ -227,123 +228,31 @@ def test_cli_loads_saved_fleet_and_preserves_legacy_server_settings(tmp_path, mo
     assert settings.small == ['saved'] and settings.speech == ['voice'] and port == 8123
 
 
-def test_audio_configuration_is_scoped_atomic_and_survives_restart(tmp_path):
+def test_audio_configuration_is_scoped_atomic_and_survives_restart(tmp_path, monkeypatch, local_stt_doubles):
+    monkeypatch.setattr('src.stt.local.ModelFiles.load', lambda self, name: object())
     path = tmp_path / 'config.json'
     path.write_text(json.dumps({'compute': {'susi_api_key': 'operator-key', 'endpoints': [{'url': CLOUD, 'api_key': 'chat-only'}]}}))
     headers = {'Authorization': 'Bearer operator-key'}
     with TestClient(create_compute_app(config_path=path)) as client:
         stt, tts = CONFIG + '/stt', CONFIG + '/tts'
         original = client.get(tts).json()
-        body = {'revision': original['revision'], 'endpoints': [{'provider': 'openai', 'url': CLOUD + '/audio/transcriptions', 'api_key': 'stt-only'}],
-                'models': [{'name': 'whisper-large', 'alias': 'smart', 'endpoints': [CLOUD]}]}
+        body = {'revision': original['revision'], 'models': ['tiny.en', 'medium']}
         assert client.put(stt, json=body).status_code == 401
         saved = client.put(stt, json=body, headers=headers)
-        assert saved.status_code == 200 and 'stt-only' not in saved.text
-        assert saved.json()['endpoints'][0]['url'] == CLOUD
-        assert saved.json()['endpoints'][0]['key_configured']
+        assert saved.status_code == 200 and saved.json()['models'] == body['models']
+        body = {'revision': original['revision'], 'synthesis': {'voices': ['anna'], 'default_voice': 'anna'}}
         assert client.put(tts, json=body, headers=headers).status_code == 409
-        body.update(revision=saved.json()['revision'], endpoints=[{'provider': 'openai', 'url': CLOUD}],
-                    models=[{'name': 'speak', 'alias': 'small', 'voice': 'coral'}])
+        body['revision'] = saved.json()['revision']
         voice = client.put(tts, json=body, headers=headers).json()
-        assert not voice['endpoints'][0]['key_configured']
-        bad = {**body, 'revision': voice['revision'], 'models': [{'name': 'speak', 'endpoints': [LOCAL]}]}
+        assert voice['synthesis']['default_voice'] == 'anna'
+        bad = {**body, 'revision': voice['revision'], 'synthesis': {'voices': ['fake'], 'default_voice': 'fake'}}
         assert client.put(tts, json=bad, headers=headers).status_code == 422
-        assert client.get(stt).json()['models'] == [{'name': 'whisper-large', 'ranking': 0, 'endpoints': [CLOUD]}]
+        assert client.get(stt).json()['models'] == ['tiny.en', 'medium']
     with TestClient(create_compute_app(config_path=path)) as client:
-        assert client.get(tts).json()['models'][0]['voice'] == 'coral'
-        assert client.get(stt).json()['endpoints'][0]['key_configured']
+        assert client.get(tts).json()['synthesis']['default_voice'] == 'anna'
+        assert client.get(stt).json()['models'] == ['tiny.en', 'medium']
         assert client.get(CONFIG).json()['endpoints'][0]['key_configured']
     assert set(json.loads(path.read_text())['compute']) == {'susi_api_key', 'endpoints', 'stt', 'tts'}
-
-
-def test_transcription_balances_concurrent_and_sequential_uploads_and_monitors_real_load(tmp_path):
-    a, b, down = ['http://' + host + '.test/v1' for host in ('a', 'b', 'down')]
-    fleet = {'endpoints': [{'url': url, 'api_key': 'stt-key'} for url in (a, b, down)],
-             'models': [{'name': 'asr', 'alias': 'smart', 'ranking': 9},
-                        {'name': 'cheap', 'alias': 'small', 'ranking': 1, 'endpoints': [a]}]}
-    async def scenario():
-        first, resume = asyncio.Event(), asyncio.Event()
-        posts = []
-        async def provider(request):
-            assert request.headers['authorization'] == 'Bearer stt-key'
-            if request.url.host == 'down.test':
-                raise httpx.ConnectError('offline')
-            if request.method == 'GET':
-                return httpx.Response(200, json={'data': [{'id': 'asr'}, {'id': 'cheap'}]})
-            assert request.url.path == '/v1/audio/transcriptions'
-            assert b'filename="clip.webm"' in request.content and b'Content-Type: audio/webm' in request.content
-            model, = [name for name in ('asr', 'cheap') if f'\r\n{name}\r\n'.encode() in request.content]
-            assert b'audio-data' in request.content
-            posts.append((request.url.host, model))
-            if len(posts) == 1:
-                first.set()
-                await resume.wait()
-            return httpx.Response(200, json={'text': 'recognized'})
-        settings = ComputeSettings(stt=fleet, endpoints=['chat-only.test:8000'], speech=[])
-        app = create_compute_app(settings, config_path=tmp_path/'config.json', chat_transport=httpx.MockTransport(provider))
-        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                                                     base_url='http://brain.test') as client:
-            def post():
-                return client.post('/v1/audio/transcriptions', data={'model': 'smart'}, headers={'Authorization': 'Bearer caller-key'},
-                                   files={'file': ('clip.webm', b'audio-data', 'audio/webm')})
-            pending = asyncio.create_task(post())
-            await asyncio.wait_for(first.wait(), 2)
-            status = (await client.get('/api/v1/compute/monitoring/stt')).json()['endpoints']
-            assert [x['url'] for x in status] == [a, b, down]
-            assert status[1]['inventory'] == ['asr', 'cheap'] and status[2]['inventory'] is None
-            assert status[0]['models'][0]['active_requests'] == status[0]['active_requests'] == 1
-            assert 'cheap' not in [x['name'] for x in status[1]['models']]
-            assert status[2]['status'] == 'unavailable' and status[2]['models'][0]['advertised'] is None
-            assert (await client.get('/api/v1/compute/chat/connections')).json()['active_connections'] == 1
-            assert (await post()).json() == {'text': 'recognized'}
-            resume.set()
-            assert (await pending).json() == {'text': 'recognized'}
-            assert (await post()).status_code == (await post()).status_code == 200
-            assert posts == [('a.test', 'asr'), ('b.test', 'asr'), ('a.test', 'cheap'), ('a.test', 'asr')]
-            assert (await client.get('/api/v1/compute/chat/connections')).json()['active_connections'] == 0
-            rows = (await client.get('/api/v1/compute/monitoring/models')).json()['models']
-            assert {(row['endpoint'], row['model']): row['routed_requests'] for row in rows} == {
-                (a, 'asr'): 2, (b, 'asr'): 1, (down, 'asr'): 0, (a, 'cheap'): 1,
-            }
-            path = CONFIG + '/stt'
-            latest = (await client.get(path)).json()
-            body = {'revision': latest['revision'], 'endpoints': [{'url': url, 'provider': 'openai'} for url in (a, b, down)],
-                    'models': [dict(route, endpoints=[]) for route in latest['models']]}
-            updated = await client.put(path, json=body)
-            assert updated.is_success
-            assert (await post()).status_code == 503
-            body['revision'] = updated.json()['revision']
-            body['models'][1]['endpoints'] = [b]
-            assert (await client.put(path, json=body)).is_success
-            assert (await post()).json() == {'text': 'recognized'}
-            assert posts[4:] == [('b.test', 'cheap')]
-    asyncio.run(scenario())
-
-
-def test_configured_stt_route_never_falls_back_to_local_or_cloud_on_failure(tmp_path):
-    calls = []
-    def handler(request):
-        calls.append(request.method)
-        return httpx.Response(200, json={'data': []})
-    fleet = {'endpoints': [{'url': CLOUD}], 'models': [{'name': 'not-installed', 'alias': 'tiny'}]}
-    app = create_compute_app(ComputeSettings(stt=fleet), config_path=tmp_path/'config.json', chat_transport=httpx.MockTransport(handler))
-    with TestClient(app) as client:
-        result = client.post('/v1/audio/transcriptions', files={'file': ('clip.wav', b'bytes')}, data={'model': 'small'})
-        assert result.status_code == 503 and calls == ['GET']
-        snapshot = client.get('/api/v1/compute/monitoring/stt').json()
-        assert snapshot['endpoints'][0]['models'][0]['advertised'] is False
-
-
-def test_calibration_honors_managed_tts_service_credentials_and_assignments(tmp_path):
-    urls = ['http://one.test/v1', 'http://two.test/v1', 'http://three.test/v1']
-    shared = [{'provider': 'ollama', 'url': url} for url in urls]
-    tts = {'endpoints': [shared[0], {**shared[1], 'api_key': 'tts-only'}, shared[2]],
-           'models': [{'name': 'voice', 'voice': 'marin', 'endpoints': urls[:2]}]}
-    settings = ComputeSettings(endpoints=shared, speech=['old-voice'], tts=tts)
-    with TestClient(create_compute_app(settings, config_path=tmp_path/'config.json')) as client:
-        result = client.get('/api/v1/compute/calibration').json()
-        assert result['speech_models'] == [{'name': 'voice', 'voice': 'marin', 'endpoints': urls[:1]}]
-        assert 'tts-only' not in str(result)
 
 
 def test_overview_uses_configured_pairs_normalized_counts_and_survives_edits(tmp_path):
@@ -367,9 +276,8 @@ def test_overview_uses_configured_pairs_normalized_counts_and_survives_edits(tmp
             assert 'hidden-key' not in response.text
             return {row['model']: row for row in response.json()['models']}
         rows = snapshot()
-        assert calls == [] and set(rows) == {'unused', 'echo', 'reader'}
+        assert calls == [] and set(rows) == {'unused', 'echo'}
         assert rows['unused']['endpoint'] is None and rows['unused']['endpoint_active_requests'] is None
-        assert rows['reader']['categories'] == [{'service': 'tts', 'selector': 'on', 'ranking': 0}]
         assert rows['echo']['endpoint'] == LOCAL and rows['echo']['tokens_per_second'] is None
         assert client.post(CHAT, json=PAYLOAD).status_code == 429
         calibration = app.state.calibration
@@ -384,33 +292,27 @@ def test_overview_uses_configured_pairs_normalized_counts_and_survives_edits(tmp
         assert sorted(calls) == ['GET', 'GET', 'POST']
 
 
-def test_model_load_precedes_host_load_and_is_shared_between_service_aliases():
-    from src.fleet_monitor import model_overview
+def test_busy_calibration_reservation_excludes_all_models_of_that_provider():
+    from src.shared.http.errors import ServiceError
     from src.routing import ChatRouting
 
     settings = ComputeSettings(endpoints=[{'url': LOCAL, 'provider': 'ollama'}, {'url': CLOUD}],
         speech=[], smart=[{'name': 'echo', 'endpoints': [LOCAL]}, {'name': 'busy', 'endpoints': [CLOUD]}],
-        stt={'endpoints': [{'url': LOCAL}, {'url': CLOUD}], 'models': [
+        tts={'endpoints': [{'url': LOCAL}, {'url': CLOUD}], 'models': [
             {'name': 'echo:latest', 'alias': 'dictate', 'endpoints': [LOCAL]},
             {'name': 'busy', 'alias': 'dictate', 'ranking': 100, 'endpoints': [CLOUD]}]})
     routing = ChatRouting(settings, settings.chat_endpoints)
     local, cloud = routing.endpoints
     routing.reserve(local, 'other', 'chat')
     routing.reserve(local, 'other', 'chat')
-    routing.reserve(cloud, 'busy', 'chat')
+    calibration = routing.reserve(cloud, 'busy')
     inventories = [['Echo'], ['busy']]
+    with pytest.raises(ServiceError, match='busy'):
+        routing.select('smart', inventories)
+    calibration.release()
     endpoint, model, lease = routing.select('smart', inventories)
-    assert (endpoint.url, model) == (LOCAL, 'Echo')
-    # Both models now have one request. The less busy host wins the audio assignment.
-    remote = settings.audio_endpoints('stt')
-    choices = [(remote[0], 'echo:latest', 0, None), (remote[1], 'busy', 100, None)]
-    assert routing.select_audio('stt', choices)[0].url == CLOUD
+    assert (endpoint.url, model) == (CLOUD, 'busy')
     lease.release()
-    assert routing.select_audio('stt', choices)[0].url == LOCAL
-    rows = {row.endpoint: row for row in model_overview(routing).models}
-    assert len(model_overview(routing).models) == 2
-    assert {route.selector for route in rows[LOCAL].categories} == {'smart', 'on'}
-    assert (rows[LOCAL].active_requests, rows[LOCAL].routed_requests) == (1, 2)
 
 
 def test_live_balancing_feed_tracks_short_calls_calibration_and_removed_targets(tmp_path):
@@ -434,7 +336,7 @@ def test_live_balancing_feed_tracks_short_calls_calibration_and_removed_targets(
                 short = chat.routing.reserve(endpoint, 'Echo', 'chat')
                 short.release()
                 short.release()
-                call = chat.routing.reserve(endpoint, 'echo:latest', 'stt')
+                call = chat.routing.reserve(endpoint, 'echo:latest', 'tts')
                 probe = chat.routing.reserve(endpoint, 'echo')
                 a, b = await asyncio.gather(frame(first), frame(second))
                 row, = a['models']

@@ -1,0 +1,36 @@
+# Daily service archives use sqlite3 from the Python standard library.
+# Terminal capture uses Python standard-library pipes and JSONL.
+# Complete runtime for the checkout, Python distribution and Docker image.
+fastapi>=0.115,<1
+starlette>=0.40,<2
+pydantic>=2.12,<3
+uvicorn>=0.30,<1
+websockets>=13,<18
+python-multipart>=0.0.20,<1
+werkzeug>=3.1,<4
+httpx>=0.27,<1
+# Host telemetry for the system API and operations dashboard.
+psutil>=5.9,<8
+
+# Supervised local transcription workers use Whisper or Vosk, native mono PCM WAV and bounded FFmpeg decoding.
+openai-whisper==20250625
+vosk>=0.3.44,<0.4
+
+# PyTorch runs local speech models and reuses identical Whisper CPU encoder windows.
+torch>=2.6,<3
+torchaudio>=2.6,<3
+
+# In-process speech synthesis with preset voice embeddings.
+pocket-tts[audio]==4.0.1
+
+# Piper ONNX sessions with native provider selection and resampling to the shared 24 kHz wire format.
+piper-tts[ja,th,zh]==1.9.0
+onnxruntime>=1.20,<2
+numpy>=2
+scipy>=1.13
+
+# Resemble AI Chatterbox with NumPy 2 compatible dependency metadata.
+videopython-chatterbox==0.1.7.post2
+resemble-perth==1.0.1
+# Model downloads for the Piper Thorsten High preset and Hub errors for Chatterbox.
+huggingface-hub>=0.27

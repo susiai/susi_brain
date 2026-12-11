@@ -3,6 +3,7 @@
 import argparse
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -16,10 +17,11 @@ def main():
     from src.main import create_compute_app
     from src.config import ComputeSettings
 
-    schema = create_compute_app(ComputeSettings()).openapi()
+    with TemporaryDirectory() as directory:
+        schema = create_compute_app(ComputeSettings(), config_path=Path(directory) / "config.json").openapi()
     target = ROOT / "src" / "swagger.yaml"
     if args.check:
-        if not target.is_file() or yaml.safe_load(target.read_text()) != schema:
+        if not target.is_file() or yaml.safe_load(target.read_text(encoding="utf-8")) != schema:
             parser.exit(1, "Compute specification is stale; run scripts/export_compute_openapi.py.\n")
     else:
         target.parent.mkdir(parents=True, exist_ok=True)

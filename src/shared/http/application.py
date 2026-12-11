@@ -14,7 +14,8 @@ from starlette.exceptions import HTTPException
 from ..observability.correlation import correlation_scope
 from ..web.swagger import install_swagger_routes
 from .errors import ServiceError
-from .responses import PROBLEM_SCHEMA, problem_response, problem_responses
+from .openapi import install_openapi
+from .responses import problem_response, problem_responses
 
 HEALTH_RESPONSE = {200: {"content": {"application/json": {"example": {"status": "ok"}}}}}
 
@@ -136,12 +137,13 @@ def create_scaffold_app(
 ):
     """Compose common HTTP behavior; application-specific routes stay with their owner."""
     prefix = f"/api/v1/{owner}"
+    default_errors = problem_responses(404, 405, 422, 500)
     app = FastAPI(
         title="SUSI " + owner.title(), version="0.1.0", lifespan=runtime.lifespan,
         description=description or "Native application health, status and locally hosted API documentation.",
         openapi_url=None, docs_url=None, redoc_url=None,
         servers=[{"url": "/"}],
-        responses=problem_responses(404, 405, 422, 500),
+        responses=default_errors,
     )
     app.state.settings = settings
     app.state.runtime = runtime
@@ -174,31 +176,5 @@ def create_scaffold_app(
         return {**status_example, "ready": healthy, "dependencies": dependencies}
 
     install_operational_routes(app, owner, service_status, status_example)
-    original_openapi = app.openapi
-
-    def openapi():
-        schema = original_openapi()
-        schema["security"] = []
-        schema.setdefault("components", {}).setdefault("schemas", {})["Problem"] = PROBLEM_SCHEMA
-        for methods in schema["paths"].values():
-            for operation in methods.values():
-                correlation_parameter = {
-                    "name": "X-Request-ID", "in": "header", "required": False,
-                    "description": "Safe ASCII correlation ID; missing or invalid values are replaced by a UUID. This is not an inference or idempotency ID.",
-                    "schema": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$"},
-                }
-                parameters = operation.setdefault("parameters", [])
-                if not any(parameter.get("in") == "header" and parameter.get("name") == "X-Request-ID" for parameter in parameters):
-                    parameters.append(correlation_parameter)
-                for status, response in operation["responses"].items():
-                    headers = response.setdefault("headers", {})
-                    headers["X-Request-ID"] = {
-                        "description": "The accepted or generated request correlation ID.",
-                        "schema": {"type": "string"},
-                    }
-                    if status in {"429", "503"}:
-                        headers.setdefault("Retry-After", {"schema": {"type": "string", "enum": ["1"]}})
-        return schema
-
-    app.openapi = openapi
+    install_openapi(app, default_errors)
     return app

@@ -1,10 +1,7 @@
 /* Run with node --test test/test_tts.mjs; no speech model or audio device is used. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
-
-const source = await readFile(new URL('../docs/tts.js', import.meta.url));
-const {readSpeech, waveHeader, mountTTS} = await import('data:text/javascript;base64,' + source.toString('base64'));
+import {readSpeech, waveHeader, mountTTS} from '../docs/tts.js';
 
 function wav(unknown = false) {
   const bytes = new Uint8Array(96044), view = new DataView(bytes.buffer);
@@ -51,7 +48,11 @@ test('a stream failure cancels and releases its reader', async () => {
   assert.ok(cancelled && released);
 });
 
-function fixture(t, fetch) {
+const pocket = {id: 'pocket-tts', default_voice: 'juergen', voices: {juergen: 'juergen'},
+  languages: {de: 'German'}, voice_languages: {juergen: 'de'}, language_mode: 'voice',
+  max_input_characters: 4096, endpoints: {speech: '/proxy/api/v1/compute/tts/audio/speech'}};
+
+async function fixture(t, fetch, models = [pocket]) {
   const nodes = [], revoked = [];
   class Element extends EventTarget {
     constructor(tag, text = '', attributes = {}) {
@@ -64,14 +65,14 @@ function fixture(t, fetch) {
     pause() { this.paused = true; }
     load() {}
   }
-  const window = Object.getOwnPropertyDescriptor(globalThis, 'window');
-  Object.defineProperty(globalThis, 'window', {configurable: true, value: new EventTarget()});
   t.mock.method(globalThis, 'fetch', fetch);
   t.mock.method(URL, 'createObjectURL', () => 'blob:test-audio');
   t.mock.method(URL, 'revokeObjectURL', value => revoked.push(value));
   const view = mountTTS({panel: new Element('panel'), root: '/proxy/api/v1/compute',
+    api: async path => { assert.equal(path, '/tts/models'); return {data: models}; },
     node: (...args) => new Element(...args), table: () => new Element('table')});
-  t.after(() => { view.dispose(); if (window) Object.defineProperty(globalThis, 'window', window); else delete globalThis.window; });
+  await view.refresh();
+  t.after(() => view.dispose());
   const find = label => nodes.find(node => node.attributes['aria-label'] === label || node.attributes.id === label)
     || nodes.find(node => node.textContent === label);
   return {view, find, revoked, submit(text = 'Grüße.') {
@@ -87,10 +88,10 @@ async function until(check) {
 
 test('only explicit generation calls the prefixed API; playback URLs are released on navigation', async t => {
   let calls = 0;
-  const f = fixture(t, async (url, options) => {
+  const f = await fixture(t, async (url, options) => {
     calls++;
-    assert.equal(url, '/proxy/api/v1/compute/speech');
-    assert.deepEqual(JSON.parse(options.body), {model: 'small', input: 'Grüße.', response_format: 'wav'});
+    assert.equal(url, '/proxy/api/v1/compute/tts/audio/speech');
+    assert.deepEqual(JSON.parse(options.body), {model: 'pocket-tts', input: 'Grüße.', response_format: 'wav'});
     return new Response(wav(true), {headers: {'Content-Type': 'audio/wav'}});
   });
   assert.equal(calls, 0);
@@ -103,15 +104,15 @@ test('only explicit generation calls the prefixed API; playback URLs are release
   assert.equal(f.find('Speech playback').paused, true);
 });
 
-test('the playground offers the public aliases and rejects oversized input locally', t => {
-  const f = fixture(t, () => assert.fail('No generation expected.'));
-  assert.deepEqual(f.find('Speech model').children.map(option => option.textContent), ['small', 'smart']);
+test('the playground lists the discovered synthesizer and rejects oversized input locally', async t => {
+  const f = await fixture(t, () => assert.fail('No generation expected.'));
+  assert.deepEqual(f.find('Speech model').children.map(option => option.textContent), ['pocket-tts']);
   f.submit('😀'.repeat(4097));
   assert.match(f.find('tts-status').textContent, /1–4096/);
 });
 
 test('upstream errors and cancellation leave no downloadable audio', async t => {
-  const f = fixture(t, async () => new Response(JSON.stringify({error: {message: 'No model available.'}}), {status: 503}));
+  const f = await fixture(t, async () => new Response(JSON.stringify({error: {message: 'No model available.'}}), {status: 503}));
   f.submit();
   await until(() => f.find('tts-status').textContent.startsWith('Speech failed'));
   assert.match(f.find('tts-status').textContent, /No model available/);
@@ -120,7 +121,7 @@ test('upstream errors and cancellation leave no downloadable audio', async t => 
 
 test('cancelling a pending request aborts its fetch and restores the form', async t => {
   let aborted = false;
-  const f = fixture(t, (url, options) => new Promise((resolve, reject) => {
+  const f = await fixture(t, (url, options) => new Promise((resolve, reject) => {
     options.signal.addEventListener('abort', () => { aborted = true; reject(new DOMException('Cancelled', 'AbortError')); });
   }));
   f.submit(); f.find('Cancel').dispatchEvent(new Event('click'));
@@ -128,4 +129,140 @@ test('cancelling a pending request aborts its fetch and restores the form', asyn
   assert.ok(aborted);
   assert.equal(f.find('Generate speech →').disabled, false);
   assert.equal(f.find('Generated speech').hidden, true);
+});
+
+test('the playground starts on the saved Piper model and switches its voice options with the model', async t => {
+  const name = 'de_DE-test-medium', id = 'piper/' + name;
+  const piper = {...pocket, id, is_default: true, default_voice: '1', voices: {'0': 'Erste', '1': 'Zweite'},
+    language_mode: 'fixed', languages: {de_DE: 'de_DE'}, voice_languages: {}};
+  const f = await fixture(t, async (url, options) => {
+    assert.equal(url, '/proxy/api/v1/compute/tts/audio/speech');
+    assert.deepEqual(JSON.parse(options.body), {model: id, voice: '0', input: 'Grüße.', response_format: 'wav'});
+    return new Response(wav(true), {headers: {'Content-Type': 'audio/wav'}});
+  }, [pocket, piper]);
+  const model = f.find('Speech model'), voice = f.find('Voice');
+  assert.equal(model.value, id);
+  assert.deepEqual(voice.children.map(option => option.textContent), ['Configured default (Zweite)', 'Erste', 'Zweite']);
+  voice.value = '0';
+  f.submit();
+  await until(() => f.find('tts-status').textContent.startsWith('Speech complete'));
+  model.value = 'pocket-tts';
+  model.dispatchEvent(new Event('change'));
+  assert.equal(voice.value, '');
+  assert.deepEqual(voice.children.map(option => option.textContent), ['Configured default (juergen · German)', 'juergen · German']);
+});
+
+test('Chatterbox offers languages separately from its reference voices', async t => {
+  const name = 'chatterbox-multilingual', card = {...pocket, id: name, is_default: true, language_mode: 'request',
+    languages: {de: 'German', en: 'English'}, default_language: 'de', voice_languages: {},
+    default_voice: 'builtin', voices: {builtin: 'Built-in voice', reader: 'reader'}};
+  const f = await fixture(t, async (_, options) => {
+    assert.deepEqual(JSON.parse(options.body), {model: name, input: 'Hello.', voice: 'reader', language: 'en', response_format: 'wav'});
+    return new Response(wav(), {headers: {'Content-Type': 'audio/wav'}});
+  }, [pocket, card]);
+  const lang = f.find('Output language');
+  assert.deepEqual(lang.children.map(option => option.textContent), ['Configured default (German)', 'German', 'English']);
+  lang.value = 'en';
+  f.find('Voice').value = 'reader';
+  f.submit('Hello.');
+  await until(() => f.find('tts-status').textContent.startsWith('Speech complete'));
+  const model = f.find('Speech model');
+  model.value = 'pocket-tts'; model.dispatchEvent(new Event('change'));
+  assert.equal(f.find('Language').hidden, true);
+});
+
+test('model options rank Piper first while honoring the saved default and current choice', async t => {
+  const thorsten = 'piper/de_DE-thorsten-high', custom = 'piper/a-voice', chatterbox = 'chatterbox-multilingual';
+  const f = await fixture(t, () => assert.fail('Unexpected synthesis'), [
+    {...pocket, id: chatterbox}, {...pocket, id: custom}, {...pocket, is_default: true}, {...pocket, id: thorsten}]);
+  const model = f.find('Speech model');
+  assert.deepEqual(model.children.map(option => option.attributes.value), [thorsten, custom, 'pocket-tts', chatterbox]);
+  assert.equal(model.value, 'pocket-tts');
+  model.value = chatterbox;
+  await f.view.refresh();
+  assert.equal(model.value, chatterbox);
+});
+
+test('a saved Chatterbox with missing runtime is selectable and explains how to restore synthesis', async t => {
+  const name = 'chatterbox-multilingual';
+  const card = {...pocket, id: name, name: 'Chatterbox Multilingual', is_default: true,
+    readiness: {status: 'unavailable', runtime: 'missing', detail: 'Install the Chatterbox runtime.'}};
+  const f = await fixture(t, () => assert.fail('Unexpected inference'), [card, pocket]);
+  const model = f.find('Speech model'), generate = f.find('Generate speech →'), notice = f.find('tts-runtime-notice');
+  assert.equal(model.value, name);
+  assert.match(model.children.at(-1).textContent, /runtime missing/);
+  assert.equal(model.disabled, false);
+  assert.equal(generate.disabled, true);
+  assert.equal(notice.textContent, card.readiness.detail);
+  f.submit();
+  model.value = pocket.id;
+  model.dispatchEvent(new Event('change'));
+  assert.equal(generate.disabled, false);
+  assert.equal(notice.hidden, true);
+  model.value = name;
+  card.readiness = {status: 'unverified', runtime: 'detected'};
+  await f.view.refresh();
+  assert.equal(model.value, name);
+  assert.equal(generate.disabled, false);
+  assert.equal(notice.hidden, true);
+});
+
+test('a missing default voice selects an advertised voice explicitly', async t => {
+  const f = await fixture(t, async (_, options) => {
+    assert.equal(JSON.parse(options.body).voice, 'juergen');
+    return new Response(wav(), {headers: {'Content-Type': 'audio/wav'}});
+  }, [{...pocket, default_voice: null}]);
+  assert.equal(f.find('Voice').value, 'juergen');
+  f.submit();
+  await until(() => f.find('tts-status').textContent.startsWith('Speech complete'));
+});
+
+test('an empty synthesis catalogue disables generation', async t => {
+  const f = await fixture(t, () => assert.fail('No generation expected.'), []);
+  assert.equal(f.find('Generate speech →').disabled, true);
+  assert.equal(f.find('tts-status').textContent, 'No synthesis models are available.');
+});
+
+test('configuration preview keeps the saved Chatterbox default when its runtime is missing', async t => {
+  const {mountSynthesisConfiguration} = await import('../docs/ui/synthesis.js');
+  const elements = new Map();
+  class Element extends EventTarget {
+    children = [];
+    value = '';
+    append(...items) { this.children.push(...items); }
+    replaceChildren(...items) { this.children = items; }
+    setAttribute(name, value) { this[name] = value; }
+    get options() { return this.children; }
+    pause() {}
+  }
+  function field(id) {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id);
+  }
+  const doc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', {configurable: true, value: {
+    getElementById: field, createElement: () => new Element(), createTextNode: text => text,
+  }});
+  t.after(() => { if (doc) Object.defineProperty(globalThis, 'document', doc); else delete globalThis.document; });
+  const id = 'chatterbox-multilingual', detail = 'Install the Chatterbox runtime.';
+  const snapshot = {synthesis: {enabled: true, default_model: id, chatterbox_enabled: true, chatterbox_voice: 'builtin',
+    chatterbox_language: 'de', voices: ['juergen'], default_voice: 'juergen', piper_models: {}, pocket_enabled: false},
+    readiness: {default_model: id, selectors: {'tts-1': 'unavailable'}, models: [{id, status: 'unavailable', runtime: 'missing', detail}]},
+    catalogue: {juergen: 'german'}, installed: {}, piper_catalogue: {}, chatterbox_installed: false,
+    chatterbox_voices: ['builtin'], chatterbox_languages: {de: 'German'}};
+  const page = mountSynthesisConfiguration({root: '/api/v1/compute', api: async () => snapshot});
+  t.after(() => page.dispose());
+  await page.refresh();
+  assert.equal(field('synthesis-default').value, id);
+  assert.equal(field('preview-model').value, id);
+  assert.match(field('preview-model').options[0].textContent, /runtime missing/);
+  assert.equal(field('preview-voice').value, 'builtin');
+  assert.equal(field('preview-runtime').textContent, detail);
+  assert.equal(field('preview-submit').disabled, true);
+  snapshot.chatterbox_installed = true;
+  snapshot.readiness.models[0] = {id, status: 'unverified', runtime: 'detected'};
+  await page.refresh(true);
+  assert.equal(field('preview-model').value, id);
+  assert.equal(field('preview-runtime').hidden, true);
+  assert.equal(field('preview-submit').disabled, false);
 });

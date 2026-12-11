@@ -6,7 +6,7 @@ import os
 from hmac import compare_digest
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Generic, Literal
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import Depends, Request, Response
@@ -15,9 +15,11 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from .shared.config.settings import CONFIG_LIMIT, read_config
 from .shared.http.errors import ServiceError
 from .shared.http.responses import problem_responses
-from .config import AudioModel, AudioRoute, ChatEndpoint, ChatModel, ChatRankings, ComputeSettings, SynthesisModel
+from .config import ChatEndpoint, ChatModel, ChatRankings, ComputeSettings
 from .shared.http.auth import bearer_header
 from .routing import ChatRouting, endpoint_id
+from .stt.configuration import install_transcription_configuration
+from .tts.configuration import install_synthesis_configuration
 
 
 class EndpointAddress(BaseModel):
@@ -53,37 +55,14 @@ class FleetView(FleetRoutes):
     rankings: ChatRankings
 
 
-class AudioFleetEdit(BaseModel, Generic[AudioRoute]):
-    model_config = ConfigDict(extra='forbid')
-    revision: str
-    endpoints: list[EndpointEdit] = Field(max_length=32)
-    models: list[AudioRoute] = Field(max_length=128)
-
-
-class AudioFleetView(BaseModel, Generic[AudioRoute]):
-    revision: str
-    endpoints: list[EndpointView]
-    models: list[AudioRoute]
-    requires_key: bool
-    legacy: bool
-
-
 class FleetConfiguration:
     def __init__(self, path, calibration):
         self.path, self.calibration = Path(path), calibration
         self.document = read_config(path) if self.path.exists() else {}
         self.revision = str(uuid4())
 
-    def snapshot(self, service='chat'):
+    def snapshot(self):
         chat = self.calibration.chat
-        if service != 'chat':
-            settings = chat.settings
-            legacy = getattr(settings, service) is None
-            return dict(revision=self.revision, models=settings.audio_models(service), legacy=legacy,
-                requires_key=bool(settings.susi_api_key.get_secret_value()),
-                endpoints=[EndpointView(url=e.url, provider='ollama' if legacy else e.provider,
-                                        key_configured=bool(e.authorization_headers()))
-                           for e in settings.audio_endpoints(service)])
         return FleetView(revision=self.revision, smart=chat.settings.chat_models('smart'),
             small=chat.settings.chat_models('small'), rankings=chat.settings.rankings,
             requires_key=bool(chat.settings.susi_api_key.get_secret_value()),
@@ -114,17 +93,35 @@ class FleetConfiguration:
         finally:
             os.close(directory)
 
-    def save(self, edit, app, service='chat'):
-        if edit.revision != self.revision:
+    def persist(self, changes):
+        try:
+            self.write(changes)
+        except BlockingIOError:
+            raise ServiceError(409, 'configuration_busy', 'Another process is saving the configuration. Try again.') from None
+        except (OSError, ValueError):
+            raise ServiceError(500, 'config_write_failed', 'Could not read or write config.json in the project directory.') from None
+
+    def check_revision(self, revision):
+        if revision != self.revision:
             raise ServiceError(409, 'revision_conflict', 'Another edit was saved. Reload the configuration before editing again.')
+        settings = self.calibration.chat.settings
+        if self.path.resolve().is_relative_to(settings.data_path.resolve()):
+            raise ServiceError(409, 'public_config_path', 'Choose a public data directory that does not contain config.json.')
+
+    def save_local(self, revision, app, field, value):
+        self.check_revision(revision)
+        settings = app.state.settings.model_copy(update={field: value})
+        self.persist({field: value.model_dump()})
+        app.state.settings = settings
+        self.revision = str(uuid4())
+
+    def save(self, edit, app):
+        self.check_revision(edit.revision)
         calibration = self.calibration
-        if service == 'chat' and calibration.task and not calibration.task.done():
+        if calibration.task and not calibration.task.done():
             raise ServiceError(409, 'calibration_running', 'Finish or cancel the active calibration before changing its targets.')
         chat = calibration.chat
-        if self.path.resolve().is_relative_to(chat.settings.data_path.resolve()):
-            raise ServiceError(409, 'public_config_path', 'Choose a public data directory that does not contain config.json.')
-        targets = chat.endpoints if service == 'chat' else chat.settings.audio_endpoints(service)
-        previous = {endpoint.url: endpoint for endpoint in targets}
+        previous = {endpoint.url: endpoint for endpoint in chat.endpoints}
         endpoints = []
         canonical = {}
         try:
@@ -142,67 +139,44 @@ class FleetConfiguration:
                     data['api_key'] = original.api_key.get_secret_value()
                 endpoints.append(data)
             changes = {'endpoints': endpoints}
-            if service == 'chat':
-                if edit.rankings is None:
-                    legacy = {model.name.lower(): model.ranking for model in (*edit.small, *edit.smart)
-                              if 'ranking' in model.model_fields_set
-                              and chat.settings.rankings.get(model.name.lower()) != model.ranking}
-                    changes['rankings'] = {**chat.settings.rankings, **legacy}
-                else:
-                    changes['rankings'] = edit.rankings
-            for group in (('smart', 'small') if service == 'chat' else ('models',)):
+            if edit.rankings is None:
+                legacy = {model.name.lower(): model.ranking for model in (*edit.small, *edit.smart)
+                          if 'ranking' in model.model_fields_set
+                          and chat.settings.rankings.get(model.name.lower()) != model.ranking}
+                changes['rankings'] = {**chat.settings.rankings, **legacy}
+            else:
+                changes['rankings'] = edit.rankings
+            for group in ('smart', 'small'):
                 changes[group] = []
                 for model in getattr(edit, group):
                     record = model.model_dump(exclude_none=True)
-                    if service == 'chat':
-                        record.pop('ranking')
+                    record.pop('ranking')
                     if model.endpoints is not None:
                         record['endpoints'] = [canonical.get(url, url) for url in model.endpoints]
                     changes[group].append(record)
-            if service != 'chat':
-                changes = {service: changes}
             # Retain omission of optional routes across unrelated saves, including legacy speech.
-            previous_fields = {key: getattr(chat.settings, key) for key in chat.settings.model_fields_set}
+            current = app.state.settings
+            previous_fields = {key: getattr(current, key) for key in current.model_fields_set}
             settings = ComputeSettings(**{**previous_fields, **changes})
         except ValidationError as exc:
             # Report only the validator's diagnostic, never the submitted values or credentials.
             raise ServiceError(422, 'invalid_configuration', exc.errors(include_input=False, include_url=False)[0]['msg']) from None
 
-        try:
-            self.write(changes)
-        except BlockingIOError:
-            raise ServiceError(409, 'configuration_busy', 'Another process is saving the configuration. Try again.') from None
-        except (OSError, ValueError):
-            raise ServiceError(500, 'config_write_failed', 'Could not read or write config.json in the project directory.') from None
-
-        if service == 'chat':
-            # In-flight requests retain their generation and share outstanding reservations.
-            routing = ChatRouting(settings, settings.chat_endpoints, activity=chat.routing.activity)
-            routing.audio_last = chat.routing.audio_last
-            routing.selections = chat.routing.selections
-            routing.audio_active = chat.routing.audio_active
-            calibration.endpoints = {endpoint_id(endpoint): endpoint for endpoint in routing.endpoints}
-            routing.measurements = {key: records for key, records in calibration.results.items() if key in calibration.endpoints}
-            calibration.results = routing.measurements
-            calibration.run = None
-            calibration.speech.routing = chat.routing = routing
-            chat.endpoints = routing.endpoints
-        else:
-            chat.routing.configure(settings)
-        app.state.settings = calibration.settings = calibration.speech.settings = chat.settings = settings
-        urls = {e.url for pool in (chat.endpoints, settings.audio_endpoints('stt'), settings.audio_endpoints('tts')) for e in pool}
-        for counters in [chat.routing.active, *chat.routing.audio_active.values()]:
-            for url in list(counters):
-                if url not in urls and not counters[url]:
-                    del counters[url]
-        for kind, history in chat.routing.audio_last.items():
-            allowed = {chat.routing.audio_key(kind, e, m.name) for e in settings.audio_endpoints(kind)
-                       for m in settings.active_audio_models(kind) if m.endpoints is None or e.url in m.endpoints}
-            for pair in history.keys() - allowed:
-                del history[pair]
+        self.persist(changes)
+        # In-flight requests retain their generation and share outstanding reservations.
+        routing = ChatRouting(settings, settings.chat_endpoints, activity=chat.routing.activity)
+        routing.selections = chat.routing.selections
+        routing.last_selected = {e.url: chat.routing.last_selected[e.url] for e in routing.endpoints
+                                 if e.url in chat.routing.last_selected}
+        calibration.endpoints = {endpoint_id(endpoint): endpoint for endpoint in routing.endpoints}
+        routing.measurements = {key: records for key, records in calibration.results.items() if key in calibration.endpoints}
+        calibration.results = routing.measurements
+        calibration.run = None
+        chat.routing = routing
+        app.state.settings = settings
         self.revision = str(uuid4())
         chat.routing.activity.changed()
-        return self.snapshot(service)
+        return self.snapshot()
 
 
 def install_configuration_routes(app, configuration):
@@ -240,30 +214,5 @@ def install_configuration_routes(app, configuration):
         response.headers['Cache-Control'] = 'no-store'
         return result
 
-    def register_audio(service, model):
-        path = route + '/' + service
-
-        @app.get(path, operation_id='compute__' + service + '_configuration', tags=['Configuration'])
-        async def audio_configuration(response: Response) -> AudioFleetView[model]:
-            """Read this speech service's endpoints, enabled model/endpoint pairs, and rankings.
-            Legacy mode shows the existing synthesis targets or the built-in transcription policy.
-            On Apple Silicon Macs with no TTS or legacy speech setting, the default synthesis route
-            is phonon:de on local Ollama. Reading configuration never downloads the model."""
-            response.headers['Cache-Control'] = 'no-store'
-            return configuration.snapshot(service)
-
-        @app.put(path, operation_id='compute__save_' + service + '_configuration', tags=['Configuration'],
-                 responses=problem_responses(401, 403, 409, 422, 500), openapi_extra={'security': [{}]})
-        async def save_audio(edit: AudioFleetEdit[model], response: Response, authorized=Depends(authorize)) -> AudioFleetView[model]:
-            """Replace this service's endpoints and model routes in root config.json. Changes apply to
-            new requests. Both public model IDs share the service's enabled pool. Omit a route's endpoints for
-            all matching endpoints, list specific endpoints to enable them, or use [] to turn the route off.
-            Older alias fields are accepted and ignored. Send the current revision. A stale revision or external file edit returns 409.
-            Requires the configured SUSI Bearer key when enabled. Audio operation URLs are normalized to API bases. Provider keys are write-only and scoped
-            to the service and URL. Other services retain their settings."""
-            result = configuration.save(edit, app, service)
-            response.headers['Cache-Control'] = 'no-store'
-            return result
-
-    register_audio('stt', AudioModel)
-    register_audio('tts', SynthesisModel)
+    install_transcription_configuration(app, configuration, authorize)
+    install_synthesis_configuration(app, configuration, authorize)

@@ -40,8 +40,16 @@ async def check(client, kind, args):
         assert reply.payload["choices"]
         print(json.dumps(reply.payload, ensure_ascii=False))
     elif kind == "audio":
+        model = args.model
+        if not model:
+            catalogue = await client.get(prefix + "/stt/models")
+            catalogue.raise_for_status()
+            available = catalogue.json()["data"]
+            if not available:
+                raise RuntimeError("Load a transcription model in Brain before running the audio check.")
+            model = available[0]["id"]
         with args.file.open("rb") as audio:
-            response = await client.post("/v1/audio/transcriptions", files={"file": (args.file.name, audio, "audio/wav")}, data={"model": args.model or "small"})
+            response = await client.post("/v1/audio/transcriptions", files={"file": (args.file.name, audio, "audio/wav")}, data={"model": model})
         response.raise_for_status()
         assert isinstance(response.json()["text"], str) and response.json()["text"].strip()
         print(json.dumps(response.json(), ensure_ascii=False))
@@ -73,14 +81,14 @@ async def main():
     parser.add_argument("kind", choices=["offline", "all", "status", "openapi", "audio", "chat", "files", "metrics"], default="offline", nargs="?")
     parser.add_argument("--base-url", default="http://127.0.0.1:8042")
     parser.add_argument("--file", type=Path, default=Path(__file__).resolve().parents[1] / "wav/test_english_alex_how.wav")
-    parser.add_argument("--model", help="Transcription alias for HTTP, or a local Whisper model for offline mode.")
+    parser.add_argument("--model", help="Loaded STT model ID for HTTP, or a local Whisper model for offline mode.")
     parser.add_argument("--chat-model", choices=["smart", "small"], default="small")
     parser.add_argument("--token", default=os.environ.get("SUSI_API_KEY", ""))
     args = parser.parse_args()
     try:
         if args.kind == "offline":
-            import whisper
-            print(whisper.load_model(args.model or "tiny").transcribe(str(args.file), fp16=False)["text"])
+            from susi_brain.stt.local import WhisperTranscriber
+            print(WhisperTranscriber(args.model or "tiny").transcribe(str(args.file))["text"])
         else:
             async with httpx.AsyncClient(base_url=args.base_url.rstrip("/"), timeout=300, trust_env=False) as client:
                 for kind in (["status", "openapi", "metrics", "files", "audio", "chat"] if args.kind == "all" else [args.kind]):

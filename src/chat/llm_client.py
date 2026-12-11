@@ -57,6 +57,22 @@ class Task:
     def request_body(self, endpoint: Endpoint) -> dict:
         return {**self.options, "messages": self.messages, "model": endpoint.model_name}
 
+    def normalize_ollama_reasoning(self):
+        """Resolve the playground's reasoning controls to one Ollama Chat Completions option."""
+        reasoning = self.options.get("reasoning")
+        if not isinstance(reasoning, dict):
+            return
+        effort = reasoning.get("effort") or self.options.get("reasoning_effort")
+        if effort is None and type(reasoning.get("enabled")) is bool:
+            effort = "medium" if reasoning["enabled"] else "none"
+        if effort is not None:
+            # Ollama gives even an empty nested reasoning object priority over the flat field.
+            if reasoning.keys() <= {"enabled", "effort"}:
+                self.options.pop("reasoning")
+            else:
+                self.options["reasoning"] = {**reasoning, "effort": effort}
+            self.options["reasoning_effort"] = effort
+
 
 async def openai_api_chat_async(endpoint: Endpoint, task: Task, *, client: httpx.AsyncClient,
                                 headers: dict | None = None, timeout: float | None = None) -> httpx.Response:

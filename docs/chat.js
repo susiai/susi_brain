@@ -2,11 +2,12 @@
 'use strict';
 
 export function chatPayload(model, thinking, prompt) {
+  const effort = thinking ? 'medium' : 'none';
   return {
     model, messages: [{role: 'user', content: prompt}], stream: true,
     stream_options: {include_usage: true},
-    reasoning_effort: thinking ? 'medium' : 'none',
-    reasoning: {enabled: thinking}, chat_template_kwargs: {enable_thinking: thinking},
+    reasoning_effort: effort,
+    reasoning: {enabled: thinking, effort}, chat_template_kwargs: {enable_thinking: thinking},
   };
 }
 
@@ -18,6 +19,7 @@ export class ChatEvents {
     this.line = ''; this.data = []; this.skipLF = false;
     this.done = false; this.finishReason = null; this.firstTokenAt = null;
     this.completionTokens = null; this.model = null; this.bytes = 0;
+    this.reportedThinking = false;
   }
   push(bytes, final = false) {
     this.bytes += bytes.byteLength;
@@ -50,6 +52,7 @@ export class ChatEvents {
     if (typeof value.model === 'string') this.model = value.model;
     const count = value.usage?.completion_tokens;
     if (Number.isSafeInteger(count) && count >= 0) this.completionTokens = count;
+    if (value.usage?.completion_tokens_details?.reasoning_tokens > 0) this.reportedThinking = true;
     if (!Array.isArray(value.choices)) return; // Usage-only or provider metadata event.
     const choice = value.choices.find(item => item && (item.index === 0 || item.index === undefined));
     if (!choice) return;
@@ -60,6 +63,7 @@ export class ChatEvents {
       || (Array.isArray(delta.reasoning_details) ? delta.reasoning_details.map(item =>
         [item?.text, item?.summary].find(value => typeof value === 'string') || '').join('') : '');
     if (content || reasoning) {
+      if (reasoning.trim()) this.reportedThinking = true;
       if (this.firstTokenAt === null) this.firstTokenAt = this.now();
       this.onDelta(content, reasoning);
     }
@@ -129,6 +133,7 @@ export function mountChat({panel, sidebar = panel, root, node, select, table}) {
     event.preventDefault();
     if (controller || !prompt.value.trim() || disposed) return;
     const current = new AbortController();
+    const thinkingEnabled = thinking.value === 'on';
     controller = current;
     send.disabled = true; stop.disabled = false;
     model.disabled = true; thinking.disabled = true; prompt.readOnly = true;
@@ -136,18 +141,20 @@ export function mountChat({panel, sidebar = panel, root, node, select, table}) {
     progress.textContent = 'Connecting…';
     progress.setAttribute('data-state', 'busy');
     let reader = null, upstream = null, completed = false, ended = null;
+    const thinkingNotice = () => !thinkingEnabled && events.reportedThinking
+      ? ' · The model used reasoning with Thinking off.' : '';
     const events = new ChatEvents((text, thought) => {
       if (disposed) return;
       if (text) answer.append(document.createTextNode(text));
-      if (thought) { thoughts.hidden = false; reasoning.append(document.createTextNode(thought)); }
-      progress.textContent = 'Streaming…';
+      if (thought && thinkingEnabled) { thoughts.hidden = false; reasoning.append(document.createTextNode(thought)); }
+      progress.textContent = 'Streaming…' + thinkingNotice();
     });
     const start = performance.now();
     try {
       upstream = await fetch(root.slice(0, -'/api/v1/compute'.length) + '/v1/chat/completions', {
         method: 'POST', cache: 'no-store', credentials: 'same-origin', signal: current.signal,
         headers: {'Content-Type': 'application/json', Accept: 'text/event-stream'},
-        body: JSON.stringify(chatPayload(model.value, thinking.value === 'on', prompt.value)),
+        body: JSON.stringify(chatPayload(model.value, thinkingEnabled, prompt.value)),
       });
       if (!upstream.ok) {
         let code = 'HTTP ' + upstream.status;
@@ -169,7 +176,7 @@ export function mountChat({panel, sidebar = panel, root, node, select, table}) {
       completed = true;
       progress.setAttribute('data-state', 'success');
       if (!disposed) progress.textContent = (events.finishReason === 'length' ? 'Output limit reached' : 'Completed')
-        + ' · ' + (events.model || model.value);
+        + ' · ' + (events.model || model.value) + thinkingNotice();
     } catch (error) {
       progress.setAttribute('data-state', current.signal.aborted ? 'neutral' : 'error');
       if (!disposed) progress.textContent = current.signal.aborted ? 'Stopped. Partial response retained.' : 'Failed: ' + error.message;

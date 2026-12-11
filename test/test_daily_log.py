@@ -242,3 +242,128 @@ def test_search_orders_sequence_ids_even_when_the_wall_clock_crosses_back_to_an_
         log.log('day one again'); log.flush()
         assert [entry['sequence'] for entry in log.search()['entries']] == [3, 2, 1]
         assert [entry['sequence'] for entry in log.search(limit=1, before=3)['entries']] == [2]
+
+
+def test_blocked_flush_never_blocks_logging_and_queue_stays_bounded(tmp_path, monkeypatch):
+    from src.shared.observability import daily_log
+
+    monkeypatch.setattr(daily_log, 'MAX_PENDING_ENTRIES', 4)
+    monkeypatch.setattr(daily_log, 'CLOSE_TIMEOUT', .1)
+    entered, release = Event(), Event()
+    log = BufferedDailyLog(tmp_path, capacity=2)
+    original = log._append
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+        original(*args)
+
+    monkeypatch.setattr(log, '_append', blocked)
+    try:
+        log.log('one')
+        log.log('two')
+        assert entered.wait(2)  # High water triggers a flush before the timer.
+        for n in range(3, 11):
+            log.log(str(n))
+        info = log.metadata()
+        assert info['buffered_entries'] == 4 and info['dropped_entries'] == 6
+        assert info['retained_entries'] == 6 and info['evicted_entries'] == 4
+        assert [row['sequence'] for row in log.search()['entries']] == [10, 9, 4, 3, 2, 1]
+        log.close()
+        assert log.thread.is_alive()
+        # The timed-out writer still owns its lock until the syscall returns.
+        with pytest.raises(RuntimeError, match='active writer'):
+            BufferedDailyLog(tmp_path).start()
+    finally:
+        release.set()
+        log.close()
+        log.thread.join(3)
+    assert not log.thread.is_alive()
+    assert [row['sequence'] for row in rows(tmp_path)] == [1, 2, 3, 4]
+
+
+def test_byte_limit_and_retry_after_failed_fsync_across_midnight(tmp_path, monkeypatch):
+    from src.shared.observability import daily_log
+
+    monkeypatch.setattr(daily_log, 'MAX_PENDING_BYTES', 3000)
+    clock = Clock()
+    log = BufferedDailyLog(tmp_path, capacity=1, clock=clock)
+    with log:
+        log.log('a' * 1100)
+        original = log._append
+        def failed_after_append(*args):
+            original(*args)
+            raise OSError('fsync failed')
+        monkeypatch.setattr(log, '_append', failed_after_append)
+        with pytest.raises(OSError):
+            log.flush()
+        for _ in range(5):
+            log.log('b' * 1100)
+        info = log.metadata()
+        assert info['buffered_bytes'] <= 3000 and info['buffered_entries'] == 2 and info['dropped_entries'] == 4
+        clock.now += 60
+        monkeypatch.setattr(log, '_append', original)
+        log.flush()
+        log.log('new completion')
+        assert log.metadata()['error'] is None and log.metadata()['dropped_entries'] == 4
+    assert [row['sequence'] for row in rows(tmp_path)] == [1, 2, 7]
+    assert [len(path.read_text().splitlines()) for path in sorted(tmp_path.glob('*.jsonl'))] == [1, 2]
+
+
+def test_failed_restore_retry_replays_histogram_once_and_merges_live_ids(tmp_path, monkeypatch):
+    # A clock rollback forces an overlap between provisional and archived IDs.
+    def clock():
+        return 0
+    with BufferedDailyLog(tmp_path, clock=clock, sequence_field='id') as old:
+        old.log({'source': 'old'})
+        old.log({'source': 'old'})
+    restored = []
+    log = BufferedDailyLog(tmp_path, clock=clock, sequence_field='id', on_restore=restored.append)
+    original = log._forward
+    def unreadable(path):
+        yield next(original(path))
+        raise OSError('private read error')
+    monkeypatch.setattr(log, '_forward', unreadable)
+    with log:
+        assert log.metadata()['error'] == 'archive_unavailable'
+        log.log({'source': 'live'})
+        with pytest.raises(OSError):
+            log.flush()
+        assert log.search()['partial'] and log.metadata()['storage'] == 'process-local'
+        monkeypatch.setattr(log, '_forward', original)
+        log.flush()
+        assert [r['id'] for r in restored] == [1, 2]
+        assert [r['data']['id'] for r in log.search()['entries']] == [3, 2, 1]
+        assert log.metadata()['retained_entries'] == 3 and not log.search()['partial']
+    assert [r['sequence'] for r in rows(tmp_path)] == [1, 2, 3]
+
+
+def test_background_writer_recovers_without_operator_flush(tmp_path, monkeypatch):
+    from src.shared.observability import daily_log
+
+    monkeypatch.setattr(daily_log, 'MAX_PENDING_ENTRIES', 8)
+    directory = tmp_path / 'offline'
+    directory.write_text('unavailable')
+    full, attempted, committed = Event(), Event(), Event()
+    full.set()
+    with BufferedDailyLog(directory, capacity=2, flush_interval=.03) as log:
+        original = log._append
+        def append(path, payload):
+            if full.is_set():
+                attempted.set()
+                raise OSError('disk full')
+            original(path, payload)
+            committed.set()
+        monkeypatch.setattr(log, '_append', append)
+        log.log('during startup failure')
+        assert log.metadata()['error'] == 'archive_unavailable'
+        directory.unlink()
+        assert attempted.wait(2)
+        for i in range(20):
+            log.log(str(i))
+        assert log.metadata()['buffered_entries'] == 8
+        assert log.metadata()['dropped_entries'] == 13
+        full.clear()
+        assert committed.wait(2)
+    assert log.metadata()['error'] is None and log.metadata()['buffered_bytes'] == 0
+    assert [r['data'] for r in rows(directory)] == ['during startup failure', *map(str, range(7))]

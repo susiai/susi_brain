@@ -10,8 +10,8 @@ def main(argv=None):
     compute.add_argument("--config", help="JSON file with server and compute groups.")
     compute.add_argument("--host", help="Bind address; default 127.0.0.1.")
     compute.add_argument("--port", type=int, help="Server port; default 8042.")
-    compute.add_argument("--openai_api_key", "--openai-api-key", help="OpenAI API key; defaults to OPENAI_API_KEY.")
-    compute.add_argument("--susi_api_key", "--susi-api-key", help="Bearer token for file mutations and Realtime client secrets; defaults to SUSI_API_KEY.")
+    compute.add_argument("--openai_api_key", "--openai-api-key", help="Legacy OpenAI key accepted for configuration compatibility.")
+    compute.add_argument("--susi_api_key", "--susi-api-key", help="Bearer token for service access logs, file mutations and Realtime client secrets; defaults to SUSI_API_KEY.")
     compute.add_argument("--data-path", help="File storage directory; source checkouts default to the project's data/.")
     compute.add_argument("--endpoints", nargs="+", help="Chat/TTS targets as host:port values; use --config for URL/key objects.")
     compute.add_argument("--smart", nargs="+", help="Concrete smart model names with ranking 0; use --config for rankings.")
@@ -36,6 +36,24 @@ def main(argv=None):
     except (ValidationError, ValueError, OSError):
         parser.error("invalid configuration; check JSON fields, CLI options and SUSI_* variables")
 
+    import sys
+    from contextlib import ExitStack
+    from .terminal_capture import capture_terminal
+
+    with ExitStack() as capture:
+        try:
+            capture.enter_context(capture_terminal(settings.request_log_directory / 'terminal', settings.data_path))
+        except OSError as exc:
+            print(f'WARNING: Terminal archive capture unavailable: {exc}', file=sys.stderr)
+        try:
+            run_server(settings, server)
+        except Exception:
+            sys.excepthook(*sys.exc_info())
+            return 1
+    return 0
+
+
+def run_server(settings, server):
     import uvicorn
     from .main import create_compute_app
     from .tts.realtime import MAX_EVENT_BYTES
@@ -46,7 +64,6 @@ def main(argv=None):
     app = create_compute_app(settings)
     install_startup_hints(app, "compute", server, examples=("health/ready", "status", "capabilities"))
     uvicorn.run(app, host=server.host, port=server.port, access_log=False, ws_max_size=MAX_EVENT_BYTES)
-    return 0
 
 
 def compute_main():

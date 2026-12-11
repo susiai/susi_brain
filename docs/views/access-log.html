@@ -1,0 +1,27 @@
+  <main id="layout">
+    <article id="panel" tabindex="-1" aria-label="Service access logs">
+      <form id="archive-filters" class="overview-filters">
+        <label>Service<select id="archive-service">
+          <option value="text">Text</option><option value="tts">Text to speech</option><option value="stt">Speech to text</option>
+        </select></label>
+        <label>Day (UTC)<select id="archive-day"><option value="">Today</option></select></label>
+        <label>Client IP<input id="archive-ip" type="text" placeholder="All addresses" maxlength="64"></label>
+        <label>Min. duration (s)<input id="archive-min" type="number" min="0" step="any"></label>
+        <label>Max. duration (s)<input id="archive-max" type="number" min="0" step="any"></label>
+        <label>HTTP status<input id="archive-code" type="number" min="100" max="599" placeholder="All"></label>
+        <button type="submit">Apply filters</button>
+      </form>
+      <details id="archive-auth"><summary>Operator access</summary>
+        <label>SUSI bearer key<input id="archive-key" type="password" autocomplete="off"></label>
+        <button id="archive-unlock" type="button">Open archive</button>
+      </details>
+      <p id="archive-summary" aria-live="polite"></p>
+      <div data-ui="table-scroll" tabindex="0" aria-label="Recorded operations">
+        <table><thead><tr><th>Started (UTC)</th><th>Client IP</th><th>API operation</th><th>Model</th>
+          <th>Status</th><th>Duration</th><th>Content</th></tr></thead><tbody id="archive-rows"></tbody></table>
+      </div>
+      <div><button id="archive-newer" type="button" disabled>Newer</button>
+        <button id="archive-older" type="button" disabled>Older</button></div>
+      <section id="archive-detail" aria-live="polite" hidden></section>
+    </article>
+  </main>

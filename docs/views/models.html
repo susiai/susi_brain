@@ -1,0 +1,29 @@
+  <main id="layout">
+    <aside id="context-sidebar" aria-labelledby="model-filter-title">
+      <h2 id="model-filter-title">Model filters</h2>
+      <form id="model-filters" aria-labelledby="model-filter-title">
+        <label>Find model<input type="search" name="query" placeholder="Model name" autocomplete="off"></label>
+        <fieldset>
+          <legend>Group</legend>
+          <label><input type="radio" name="group" value="all" checked>All groups</label>
+          <label><input type="radio" name="group" value="smart">smart</label>
+          <label><input type="radio" name="group" value="small">small</label>
+          <label><input type="radio" name="group" value="speech">speech</label>
+        </fieldset>
+        <fieldset>
+          <legend>Sort by</legend>
+          <label><input type="radio" name="sort" value="speed" checked>Fastest measured</label>
+          <label><input type="radio" name="sort" value="name">Model name</label>
+        </fieldset>
+      </form>
+      <p id="inventory-checked" class="fleet-checked"></p>
+      <a href="model-overview.html">Model Overview</a>
+      <section id="service-summary" aria-label="Service status" hidden>
+        <p id="service-state" data-state="neutral"></p>
+        <p id="endpoint-count"></p>
+      </section>
+    </aside>
+    <article aria-label="Operations view">
+      <div id="panel" tabindex="-1"></div>
+    </article>
+  </main>

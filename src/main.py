@@ -14,6 +14,11 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from .access_api import install_access_routes
+from .access_archive import SERVICES, ServiceArchive
+from .access_capture import AccessCaptureMiddleware
+from .terminal_api import install_terminal_route
+from .terminal_log import TerminalLog
 from .api import install_shared_routes
 from .calibration import EndpointCalibration
 from .calibration_api import install_calibration_routes
@@ -27,9 +32,12 @@ from .monitoring_api import install_monitoring_routes
 from .shared.http.application import create_scaffold_app
 from .shared.http.runtime import ApplicationRuntime
 from .stt.api import install_transcription_routes
+from .stt.audio_service import VoiceTranscription
 from .system_service import install_system_routes
 from .tts.api import install_speech_routes
+from .tts.speech_service import SpeechSynthesis
 from .web import install_compute_web_routes
+from .workload_api import install_workload_route
 
 PREFIX = "/api/v1/compute"
 PENDING = [
@@ -51,17 +59,22 @@ def create_compute_app(settings=None, *, resources=None, chat_transport=None, co
     calibration = EndpointCalibration(chat)
     monitor = RequestMonitor(settings.request_log_capacity, log_directory=settings.request_log_directory)
 
+    archives = {service: ServiceArchive(monitor.log_store.directory / service, settings.data_path) for service in SERVICES}
+
     @asynccontextmanager
     async def lifespan(app):
-        async with runtime.lifespan(app), chat.lifespan():
+        registry = app.state.transcription.registry
+        async with runtime.lifespan(app), chat.lifespan(), registry.lifespan(app.state.settings.stt.root):
             await asyncio.to_thread(monitor.start)
             try:
                 yield
             finally:
                 try:
                     await calibration.close()
+                    await app.state.speech.close()
                 finally:
-                    await asyncio.to_thread(monitor.close)
+                    await asyncio.gather(asyncio.to_thread(monitor.close),
+                                         *(asyncio.to_thread(archive.close) for archive in archives.values()))
 
     app = create_scaffold_app(
         "compute", settings, runtime, pending=PENDING, stage="migration-step-1",
@@ -75,16 +88,23 @@ def create_compute_app(settings=None, *, resources=None, chat_transport=None, co
     app.state.calibration = calibration
     app.state.request_monitor = monitor
     app.add_middleware(RequestMonitoringMiddleware, monitor=app.state.request_monitor)
+    app.add_middleware(AccessCaptureMiddleware, archives=archives)
+    app.state.access_archives = archives
+    install_access_routes(app, archives)
+    install_terminal_route(app, TerminalLog(monitor.log_store.directory / 'terminal', settings.data_path))
     install_system_routes(app)
     install_shared_routes(app, chat)
     install_chat_routes(app, chat)
-    install_transcription_routes(app, chat)
-    install_speech_routes(app, calibration.speech)
+    app.state.transcription = VoiceTranscription(config_path.parent / "whisper-models", settings)
+    install_transcription_routes(app, app.state.transcription)
+    app.state.speech = SpeechSynthesis(app, config_path.parent)
+    realtime = install_speech_routes(app, app.state.speech)
     install_calibration_routes(app, calibration)
     install_configuration_routes(app, FleetConfiguration(config_path, calibration))
     install_fleet_monitor(app, chat)
     install_compute_web_routes(app)
     install_monitoring_routes(app, app.state.request_monitor)
+    install_workload_route(app, monitor, calibration, realtime)
 
     @app.get(PREFIX + "/capabilities", operation_id="compute__capabilities",
              responses={200: {"content": {"application/json": {"example": {"tasks": ["chat", "transcription", "speech"]}}}}})

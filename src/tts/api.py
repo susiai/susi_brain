@@ -1,68 +1,73 @@
-"""WAV downloads and Realtime sessions for speech synthesis."""
+"""OpenAI-compatible speech generation and Builder Realtime narration."""
 
+from fastapi import Request
 from fastapi.responses import Response
+from pydantic import TypeAdapter
 
-from .realtime import install_realtime_routes
+from ..shared.http.errors import ServiceError
+from ..shared.http.upstream import InferenceErrorResponse, proxy_error
+from .catalogue import MAX_INPUT_CHARACTERS, RESPONSE_FORMATS, SPEECH_PATH, TTS_BASE, SpeechEndpoints, SpeechModelCard, SpeechModelList
+from .models import ChatterboxLanguage, SpeechModelID
+from .realtime import CLIENT_SECRETS, REALTIME, install_realtime_routes
 
 
 def install_speech_routes(app, speech):
-    error = {'type': 'object', 'properties': {'error': {'type': 'object', 'properties': {
-        'message': {'type': 'string'}, 'type': {'type': 'string'},
-        'param': {'type': ['string', 'null']}, 'code': {'type': 'string'},
-    }}}}
-    app.add_api_route('/api/v1/compute/speech', speech.post, methods=['POST'], response_class=Response,
-        operation_id='compute__speech', tags=['Services'], summary='Generate speech through a configured synthesis endpoint',
-        description=(
-            'Generate streamed 24 kHz mono 16-bit PCM WAV through the configured TTS fleet. '
-            'Both small and smart use the same pool of enabled synthesis models. Without compute.tts, legacy compute.speech models use the chat endpoints. '
-            'On Apple Silicon Macs, omitting both settings selects phonon:de on local Ollama at localhost:11434. '
-            'First synthesis checks /api/show and pulls a missing model through /api/pull on Ollama 0.40.9 or later. '
-            'Concurrent requests share preparation. An explicitly empty TTS fleet or legacy speech list disables synthesis. '
-            'input is required, nonblank and at most 4096 Unicode characters. voice defaults to the model configuration '
-            '(default if omitted there). Voice matching ignores case and accents, as in Ollama. '
-            'Only response_format=wav (default), speed=1 and stream_format=audio (default) are supported. '
-            'instructions, SSE, other formats and unknown fields return 400; no transcoding is performed. '
-            'Discover /models on eligible endpoints. Ollama and legacy targets also verify speech capability and voice via /api/show. '
-            'OpenAI-compatible targets validate the requested voice during synthesis. Both receive POST /audio/speech. '
-            'Discovery defaults to 3 seconds and 1 MiB per response. '
-            'Prefer the model/endpoint pair with the fewest shared Chat/STT/TTS/calibration reservations, then lowest total endpoint load. Rotate equally loaded model/endpoint pairs. Higher ranking and lower calibrated real_time_factor '
-            'and ttfa_seconds for the exact model/voice break initial ties. Unknown metrics sort last. '
-            'Selection/reservation is atomic in this process; no hard single-model lock, waiting queue or cross-worker accounting. '
-            'Each explicit TTS endpoint uses its own optional Bearer credential and verified TLS; caller keys/cookies, redirects '
-            'and upstream cookies are not forwarded. Explicitly configured routes require preinstalled models. '
-            'WAV headers and first PCM frames are validated before success headers; audio streams without whole-response buffering. '
-            'Ollama may use 0xffffffff WAV size placeholders. Headers and PCM are forwarded unchanged; clients must accept '
-            'unknown-length streamed WAV. The response limit is 32 MiB; speech_timeout_seconds defaults to 120 for '
-            'upstream operations/idle reads and waiting for first audio, not a total generation deadline. '
-            'Failures after headers terminate the audio stream, never append JSON or change its status; monitoring marks them failed. '
-            'All paths release the reservation after closing the upstream response. '
-            'Provider error status and Retry-After are preserved; redirect and transport failures '
-            'produce local JSON errors. Request logging stores only target/timing metadata, never input text or audio. '
-            'Ollama speech currently requires Apple Silicon; the Compute proxy itself can run on Linux/Docker.'),
-        openapi_extra={'requestBody': {'required': True, 'content': {'application/json': {
-            'schema': {'type': 'object', 'additionalProperties': False, 'required': ['model', 'input'], 'properties': {
-                'model': {'type': 'string', 'enum': ['small', 'smart']},
-                'input': {'type': 'string', 'minLength': 1, 'maxLength': 4096},
-                'voice': {'type': 'string', 'minLength': 1, 'maxLength': 256,
-                          'description': 'Configured default voice when omitted.'},
-                'response_format': {'type': 'string', 'const': 'wav', 'default': 'wav'},
-                'speed': {'type': 'number', 'const': 1, 'default': 1},
-                'stream_format': {'type': 'string', 'const': 'audio', 'default': 'audio'},
-            }}, 'example': {'model': 'small', 'input': 'Hello from Compute.', 'voice': 'default', 'response_format': 'wav'},
-        }}}},
-        responses={
-            200: {'description': 'Streamed PCM WAV, including unknown-size Ollama headers',
-                  'content': {'audio/wav': {'schema': {'type': 'string', 'format': 'binary'}}}},
-            **{status: {'description': description, 'content': {'application/json': {'schema': error}},
-                        **({'headers': {'Retry-After': {'schema': {'type': 'string'},
-                              'description': '1 for local unavailability; otherwise the upstream value.'}}}
-                           if status in (429, 503) else {})}
-               for status, description in {
-                   400: 'Invalid model/input/voice or unsupported speech options; upstream rejection may also return 400.',
-                   429: 'Upstream rate limit; Retry-After is preserved.',
-                   502: 'Upstream redirect, connection failure, oversized error or invalid WAV before response headers.',
-                   503: 'No eligible synthesis route, inactive transport or failed local Ollama setup. The error message describes the failed operation.',
-                   504: 'Local model download, upstream operation or first-audio timeout before response headers.',
-               }.items()},
-        })
-    install_realtime_routes(app, speech)
+    def endpoints(request):
+        prefix = request.scope.get('root_path', '').rstrip('/')
+        return SpeechEndpoints(speech=prefix + SPEECH_PATH, realtime_client_secrets=prefix + CLIENT_SECRETS,
+                               realtime=prefix + REALTIME)
+
+    @app.get(TTS_BASE + '/models', tags=['Speech synthesis'], operation_id='compute__tts_models')
+    async def speech_models(request: Request, response: Response) -> SpeechModelList:
+        """Discover enabled synthesis models, engines, voices, languages, defaults, readiness, audio capabilities and inference paths.
+        Discovery reads metadata without loading weights. An enabled Chatterbox model remains listed with unavailable readiness when its runtime is missing."""
+        response.headers['Cache-Control'] = 'no-store'
+        return SpeechModelList(data=speech.catalogue(endpoints(request)))
+
+    @app.get(TTS_BASE + '/models/{model_id:path}', tags=['Speech synthesis'], operation_id='compute__tts_model',
+             responses={404: {'model': InferenceErrorResponse, 'description': 'Unknown or unavailable synthesis model.'}})
+    async def speech_model(model_id: str, request: Request, response: Response) -> SpeechModelCard:
+        """Retrieve one advertised synthesis model by canonical ID, including piper/<name>, or by its tts-1 alias."""
+        try:
+            route = speech.configured_route(model_id)
+            if route.voices:
+                response.headers['Cache-Control'] = 'no-store'
+                return speech.model_card(route, endpoints(request))
+        except ServiceError:
+            pass
+        error = proxy_error(404, 'model_not_found', 'The requested synthesis model is unavailable.')
+        error.headers['Cache-Control'] = 'no-store'
+        return error
+
+    for path, operation, formats in (
+        (SPEECH_PATH, 'compute__tts_speech', list(RESPONSE_FORMATS)),
+        ('/v1/audio/speech', 'compute__audio_speech', list(RESPONSE_FORMATS)),
+        ('/api/v1/compute/speech', 'compute__speech', ['wav']),
+    ):
+        properties = {
+            'model': {**TypeAdapter(SpeechModelID).json_schema(), 'description': 'Enabled TTS model ID or tts-1 for the configured default.'},
+            'input': {'type': 'string', 'minLength': 1, 'maxLength': MAX_INPUT_CHARACTERS},
+            'language': {'type': 'string', 'enum': [lang.value for lang in ChatterboxLanguage],
+                         'description': 'Optional Brain extension for Chatterbox Multilingual. Omit for the configured language.'},
+            'voice': {'type': 'string', 'description': 'Pocket TTS voice name, Piper speaker ID as a string, or Chatterbox builtin or reference voice name. Omit or use default, marin or alloy for the configured default.'},
+            'response_format': {'type': 'string', 'enum': formats, 'default': formats[0]},
+            'speed': {'type': 'number', 'const': 1, 'default': 1},
+            'stream_format': {'type': 'string', 'const': 'audio', 'default': 'audio'},
+        }
+        media = {'wav': 'audio/wav', 'pcm': 'audio/pcm', 'mp3': 'audio/mpeg'}
+        app.add_api_route(path, speech.post, methods=['POST'], response_class=Response, operation_id=operation,
+            tags=['Services'], summary='Generate speech with a local synthesis model',
+            description='Return locally synthesized audio. WAV and raw PCM stream at 24 kHz, mono, signed 16-bit '
+                        'little-endian. WAV headers use unknown lengths. Generation is bounded to 32 MiB of WAV audio. '
+                        'Each engine caches its model in an isolated worker process. A worker crash or audio timeout '
+                        'ends the request. The next request can start a fresh worker. A WAV or PCM stream that has '
+                        'already sent audio ends early on failure.',
+            openapi_extra={'requestBody': {'required': True, 'content': {'application/json': {'schema': {
+                'type': 'object', 'additionalProperties': False, 'required': ['model', 'input'], 'properties': properties}}}}},
+            responses={200: {'description': 'Generated audio bytes', 'content': {
+                media[f]: {'schema': {'type': 'string', 'format': 'binary'}} for f in formats}},
+                **{code: {'model': InferenceErrorResponse, 'description': meaning} for code, meaning in {
+                    400: 'Invalid model, text, voice or option.', 413: 'Generated audio exceeds the limit.',
+                    500: 'Generation failed.', 503: 'Service disabled, model unavailable, synthesis worker stopped or encoding failed.',
+                    504: 'Timed out waiting for local audio.'}.items()}})
+    return install_realtime_routes(app, speech)

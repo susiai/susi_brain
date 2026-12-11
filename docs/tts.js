@@ -1,9 +1,7 @@
 /* WAV synthesis, bounded browser buffering and temporary audio playback. */
-'use strict';
 
 const MAX_BYTES = 32 * 1024 * 1024;
 const UNKNOWN_SIZE = 0xffffffff;
-export const speechModelKey = name => name.toLowerCase() + (name.split('/').at(-1).includes(':') ? '' : ':latest');
 
 export function waveHeader(bytes) {
   if (bytes.length < 12) return null;
@@ -76,19 +74,88 @@ export async function readSpeech(response, {started, now = () => performance.now
   }
 }
 
-export function mountTTS({panel, sidebar = panel, root, node, table}) {
+export const CHATTERBOX_MODEL = 'chatterbox-multilingual';
+
+export const THORSTEN_HIGH = 'de_DE-thorsten-high';
+
+function synthesisSpeedRank(id) {
+  if (id === 'piper/' + THORSTEN_HIGH) return 0;
+  if (id.startsWith('piper/')) return 1;
+  if (id === 'pocket-tts') return 2;
+  if (id === CHATTERBOX_MODEL) return 3;
+  return 4;
+}
+
+export function compareSynthesisSpeed(a, b) {
+  return synthesisSpeedRank(a) - synthesisSpeedRank(b) || a.localeCompare(b, 'en');
+}
+
+export function modelOptionLabel(name, readiness) {
+  return readiness?.runtime === 'missing' ? name + ' · runtime missing' : name;
+}
+
+export function modelVoices(config, model) {
+  const saved = config.synthesis;
+  if (model === CHATTERBOX_MODEL) return {defaultVoice: saved.chatterbox_voice,
+    options: config.chatterbox_voices.map(id => [id, id === 'builtin' ? 'Built-in voice' : id])};
+  if (model === 'pocket-tts') return {defaultVoice: saved.default_voice,
+    options: saved.voices.map(name => [name, name + ' · ' + config.catalogue[name]])};
+  const name = model.slice('piper/'.length);
+  return {defaultVoice: String(saved.piper_models?.[name] ?? 0),
+    options: Object.entries(config.piper_catalogue?.[name]?.speakers || {})};
+}
+
+export function mountTTS({panel, sidebar = panel, node, table, api}) {
   let controller = null, disposed = false, objectURL = null;
   const view = node('div', undefined, {'data-ui': 'tts-view'}), form = node('form', undefined, {'data-ui': 'tts-form'});
   const settings = node('div', undefined, {'data-ui': 'tts-settings'});
   const modelLabel = node('label', 'Speech model'), model = node('select', undefined, {'aria-label': 'Speech model'});
-  const voiceLabel = node('label', 'Voice (optional)'), voice = node('input', undefined, {'aria-label': 'Voice', placeholder: 'Route default', maxlength: '256'});
-  modelLabel.append(model); voiceLabel.append(voice); settings.append(modelLabel, voiceLabel);
-  sidebar.append(settings, node('p', 'WAV / 24 kHz mono · up to 4096 characters.', {'data-ui': 'tts-hint'}));
+  const voiceLabel = node('label', 'Voice'), voice = node('select', undefined, {'aria-label': 'Voice'});
+  const languageLabel = node('label', 'Language'), language = node('select', undefined, {'aria-label': 'Output language'});
+  languageLabel.append(language);
+  languageLabel.hidden = true;
+  let cards = new Map();
+  function showOptions() {
+    const card = cards.get(model.value);
+    const previousVoice = voice.value, previousLanguage = language.value;
+    languageLabel.hidden = card?.language_mode !== 'request';
+    language.replaceChildren();
+    language.value = '';
+    if (!languageLabel.hidden) {
+      language.append(node('option', 'Configured default (' + card.languages[card.default_language] + ')', {value: ''}),
+        ...Object.entries(card.languages).map(([id, name]) => node('option', name, {value: id})));
+      language.value = Object.hasOwn(card.languages, previousLanguage) ? previousLanguage : '';
+    }
+    voice.replaceChildren();
+    if (card) {
+      const options = Object.entries(card.voices).map(([id, name]) => {
+        const lang = card.languages[card.voice_languages[id]];
+        return [id, lang ? name + ' · ' + lang : name];
+      });
+      const defaultLabel = options.find(([id]) => id === card.default_voice)?.[1];
+      if (defaultLabel) voice.append(node('option', 'Configured default (' + defaultLabel + ')', {value: ''}));
+      voice.append(...options.map(([id, label]) => node('option', label, {value: id})));
+      voice.value = Object.hasOwn(card.voices, previousVoice) ? previousVoice : defaultLabel ? '' : options[0][0];
+    }
+    const missing = card?.readiness?.runtime === 'missing';
+    runtimeNotice.hidden = !missing;
+    runtimeNotice.textContent = missing ? card.readiness.detail : '';
+    send.disabled = !card || missing;
+    count();
+  }
+  model.addEventListener('change', () => { voice.value = language.value = ''; showOptions(); });
+  modelLabel.append(model); voiceLabel.append(voice); settings.append(modelLabel, voiceLabel, languageLabel);
+  const runtimeNotice = node('p', '', {role: 'status', id: 'tts-runtime-notice'});
+  runtimeNotice.hidden = true;
+  sidebar.append(settings, runtimeNotice, node('p', 'WAV / 24 kHz mono', {'data-ui': 'tts-hint'}));
   const label = node('label', 'Text'), input = node('textarea', undefined, {rows: '6', required: '', autocomplete: 'off',
     'aria-label': 'Text to speak', placeholder: 'Write the text to read aloud…'});
   label.append(input);
-  const length = node('p', '0 / 4096 characters', {'data-ui': 'tts-hint'});
-  const count = () => { length.textContent = Array.from(input.value || '').length + ' / 4096 characters'; };
+  const length = node('p', '', {'data-ui': 'tts-hint'});
+  const count = () => {
+    const card = cards.get(model.value);
+    length.textContent = card ? Array.from(input.value || '').length + ' / ' + card.max_input_characters + ' characters' : '';
+  };
   input.addEventListener('input', count);
   const actions = node('div', undefined, {'data-ui': 'chat-actions'}), send = node('button', 'Generate speech →', {type: 'submit'});
   const stop = node('button', 'Cancel', {type: 'button'}); stop.disabled = true;
@@ -108,26 +175,47 @@ export function mountTTS({panel, sidebar = panel, root, node, table}) {
     if (objectURL) URL.revokeObjectURL(objectURL);
     objectURL = null; result.hidden = true;
   }
-  for (const alias of ['small', 'smart']) model.append(node('option', alias, {value: alias}));
-  model.value = 'small';
+  send.disabled = model.disabled = true;
+  async function refresh() {
+    if (controller) return;
+    try {
+      const {data} = await api('/tts/models');
+      if (disposed || controller) return;
+      cards = new Map(data.map(card => [card.id, card]));
+      const previous = model.value;
+      const ordered = [...data].sort((a, b) => compareSynthesisSpeed(a.id, b.id));
+      model.replaceChildren(...ordered.map(card => node('option', modelOptionLabel(card.name || card.id, card.readiness), {value: card.id})));
+      model.value = cards.has(previous) ? previous : (ordered.find(card => card.is_default) || ordered[0])?.id || '';
+      showOptions();
+      status.textContent = data.length ? '' : 'No synthesis models are available.';
+    } catch (error) {
+      if (disposed) return;
+      cards.clear(); model.replaceChildren(); model.value = ''; showOptions();
+      status.textContent = 'Could not read speech models: ' + error.message;
+    }
+    model.disabled = !model.value;
+  }
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (disposed || controller) return;
     const text = input.value || '';
-    if (!model.value || !text.trim() || Array.from(text).length > 4096) {
+    const card = cards.get(model.value);
+    if (!card || card.readiness?.runtime === 'missing') return;
+    if (!text.trim() || Array.from(text).length > card.max_input_characters) {
       status.setAttribute('data-state', 'error');
-      status.textContent = 'Enter 1–4096 characters.'; return;
+      status.textContent = 'Enter 1–' + card.max_input_characters + ' characters.'; return;
     }
     clearAudio(); controller = new AbortController();
-    send.disabled = model.disabled = voice.disabled = true; stop.disabled = false; input.readOnly = true;
+    send.disabled = model.disabled = voice.disabled = language.disabled = true; stop.disabled = false; input.readOnly = true;
     status.textContent = 'Connecting…';
     status.setAttribute('data-state', 'busy');
     const started = performance.now();
     try {
-      const response = await fetch(root + '/speech', {
+      const response = await fetch(card.endpoints.speech, {
         method: 'POST', cache: 'no-store', credentials: 'same-origin', signal: controller.signal,
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({model: model.value, voice: voice.value?.trim() || undefined, input: text, response_format: 'wav'}),
+        body: JSON.stringify({model: model.value, voice: voice.value?.trim() || undefined,
+          language: card.language_mode === 'request' && language.value || undefined, input: text, response_format: 'wav'}),
       });
       if (!response.ok) {
         let value; try { value = await response.json(); } catch {}
@@ -152,14 +240,12 @@ export function mountTTS({panel, sidebar = panel, root, node, table}) {
       if (!disposed) status.textContent = error.name === 'AbortError' ? 'Speech generation cancelled.' : 'Speech failed: ' + error.message;
     } finally {
       controller = null;
-      if (!disposed) { send.disabled = model.disabled = !model.value; voice.disabled = false; stop.disabled = true; input.readOnly = false; }
+      if (!disposed) { send.disabled = model.disabled = !model.value; language.disabled = voice.disabled = false; stop.disabled = true; input.readOnly = false; }
     }
   });
   function dispose() {
     if (disposed) return;
     disposed = true; controller?.abort(); clearAudio(); input.value = '';
-    window.removeEventListener('pagehide', dispose);
   }
-  window.addEventListener('pagehide', dispose);
-  return {dispose};
+  return {refresh, dispose};
 }

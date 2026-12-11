@@ -1,10 +1,7 @@
 /* Run with node --test test/test_chat_stream.mjs; no frontend dependencies. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
-
-const source = await readFile(new URL('../docs/chat.js', import.meta.url));
-const {ChatEvents, chatMetrics, chatPayload} = await import('data:text/javascript;base64,' + source.toString('base64'));
+import {ChatEvents, chatMetrics, chatPayload} from '../docs/chat.js';
 const bytes = new TextEncoder();
 const frame = value => 'data: ' + JSON.stringify(value) + '\n\n';
 const delta = (content, more = {}) => ({choices: [{index: 0, delta: {content, ...more}}]});
@@ -16,6 +13,8 @@ test('stateless payload requests usage and both thinking settings', () => {
     assert.deepEqual(payload.messages, [{role: 'user', content: 'Grüße <script>'}]);
     assert.equal(payload.stream_options.include_usage, true);
     assert.equal(payload.reasoning_effort, thinking ? 'medium' : 'none');
+    // Ollama reads nested effort first whenever the reasoning object exists.
+    assert.equal(payload.reasoning.effort, thinking ? 'medium' : 'none');
     assert.equal(payload.reasoning.enabled, thinking);
     assert.equal(payload.chat_template_kwargs.enable_thinking, thinking);
   }
@@ -33,11 +32,20 @@ test('arbitrary byte boundaries, multibyte text, CRLF, comments and final usage'
   events.push(new Uint8Array(), true);
   assert.equal(content, 'Grüße 👋 <b>text</b>');
   assert.equal(thinking, 'Consider…');
+  assert.equal(events.reportedThinking, true);
   assert.equal(events.done, true);
   assert.equal(events.complete, true);
   assert.deepEqual(chatMetrics(events, 1000, 3000, true), {
     duration_seconds: 2, ttft_seconds: .25, tokens_per_second: 4, completion_tokens: 8,
   });
+});
+
+test('a provider can report reasoning in usage after the answer', () => {
+  const events = new ChatEvents(() => {});
+  events.push(bytes.encode(frame(delta('Answer', {reasoning_content: ' ' })) + frame(finish('stop'))));
+  assert.equal(events.reportedThinking, false);
+  events.push(bytes.encode(frame({choices: [], usage: {completion_tokens_details: {reasoning_tokens: 4}}})));
+  assert.equal(events.reportedThinking, true);
 });
 
 test('empty and role deltas do not start TTFT; multiline SSE and LF/CR separators work', () => {

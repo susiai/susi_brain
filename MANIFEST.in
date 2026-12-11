@@ -1,14 +1,7 @@
-include requirements*.txt
-include conftest.py
-include Dockerfile
-include run.sh
-include src/requirements.txt
-recursive-include config *.json
-recursive-include scripts *.py
-recursive-include src *.md *.yaml
-recursive-include docs *
-recursive-include src/chat/fixtures *.png
-recursive-include src/shared/licenses *.txt
+# Runtime modules, dependencies and package data come from pyproject.toml.
+include .dockerignore Dockerfile requirements.txt run.sh
+include config/*.example.json
+include docs/configuration.md docs/operations.md
+include scripts/*.py
 recursive-include test *.py *.sh *.html *.wav *.mjs
-prune tests
 global-exclude .DS_Store

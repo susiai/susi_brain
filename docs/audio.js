@@ -5,6 +5,23 @@ export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 export const MAX_RECORDING_SECONDS = 180;
 const EXTENSIONS = /\.(wav|wave|mp3|mpga|mpeg|mp4|m4a|ogg|oga|flac|webm|aac|aiff|aif|opus)$/i;
 
+// Warm short-clip estimates for Apple Silicon CPU, documented in speech-performance.md.
+const transcriptionFamilies = ['tiny', 'base', 'vosk-small', 'small', 'turbo', 'medium', 'large'];
+
+export function transcriptionSpeedRank(id) {
+  let family = id.replace(/\.en$/, '');
+  if (/^vosk\/(?:vosk-model-)?small(?:[-_.]|$)/i.test(id)) family = 'vosk-small';
+  if (id === 'large-v3-turbo') family = 'turbo';
+  if (/^large-v[123]$/.test(id)) family = 'large';
+  return transcriptionFamilies.indexOf(family);
+}
+
+export function compareTranscriptionSpeed(a, b) {
+  const rankA = transcriptionSpeedRank(a), rankB = transcriptionSpeedRank(b);
+  if ((rankA < 0) !== (rankB < 0)) return rankA < 0 ? 1 : -1;
+  return rankA - rankB || a.localeCompare(b, 'en');
+}
+
 export function audioFileError(files) {
   if (files.length !== 1) return 'Choose one audio file at a time.';
   const file = files[0];
@@ -110,14 +127,20 @@ export class MicrophoneCapture {
   dispose() { this.disposed = true; this.cancel(); }
 }
 
-export function mountSpeech({panel, sidebar = panel, root, node, captureOptions = {}}) {
+export function mountSpeech({panel, sidebar = panel, root, node, api, captureOptions = {}}) {
   let disposed = false, controller = null, timer = null, recordingStarted = 0, dragDepth = 0;
+  let recordingModel, recordingLanguage;
   const view = node('div', undefined, {'data-ui': 'speech-view'});
   const modelLabel = node('label', 'Transcription model'), model = node('select', undefined, {'aria-label': 'Transcription model'});
   modelLabel.append(model);
-  sidebar.append(modelLabel);
-  for (const alias of ['small', 'smart']) model.append(node('option', alias, {value: alias}));
-  model.value = 'small';
+  const languageLabel = node('label', 'Spoken language (Whisper)');
+  const language = node('input', undefined, {type: 'text', placeholder: 'Auto-detect, or enter de, en, …',
+    'aria-label': 'Spoken language', maxlength: '3', autocapitalize: 'none', spellcheck: 'false'});
+  languageLabel.append(language);
+  sidebar.append(modelLabel, languageLabel);
+  const multilingualWhisper = id => id && !id.includes('/') && !id.endsWith('.en');
+  const knownLanguage = id => multilingualWhisper(id) ? language.value.trim().toLowerCase() : '';
+  model.addEventListener('change', update);
   const drop = node('section', undefined, {'data-ui': 'audio-drop', 'aria-label': 'Audio drop zone'});
   const fileLabel = node('label', 'Drop one audio file here, or choose a file');
   const input = node('input', undefined, {type: 'file', accept: 'audio/*,.wav,.mp3,.m4a,.mp4,.ogg,.flac,.webm,.aac,.aiff,.opus',
@@ -149,31 +172,34 @@ export function mountSpeech({panel, sidebar = panel, root, node, captureOptions 
   function update() {
     if (disposed) return;
     const recording = capture.state === 'recording', active = capture.state !== 'idle';
-    input.disabled = Boolean(controller) || active;
+    input.disabled = Boolean(controller) || active || !model.value;
     model.disabled = input.disabled;
+    languageLabel.hidden = !multilingualWhisper(model.value);
+    language.disabled = model.disabled || languageLabel.hidden;
     drop.setAttribute('aria-disabled', String(input.disabled));
-    microphone.disabled = Boolean(controller) || !capture.supported || (active && !recording);
+    microphone.disabled = Boolean(controller) || !model.value || !capture.supported || (active && !recording);
     microphone.setAttribute('aria-label', recording ? 'Stop recording and transcribe' : 'Start microphone recording');
     microphone.setAttribute('aria-pressed', String(recording));
     
     microphoneText.textContent = recording ? 'Stop & transcribe' : 'Record microphone';
     cancel.disabled = !controller && !active;
   }
-  async function transcribe(audio, filename) {
+  async function transcribe(audio, filename, modelId, sourceLabel, spokenLanguage = knownLanguage(modelId)) {
     if (disposed || controller || capture.state !== 'idle') return;
     const error = audioFileError([{size: audio.size, type: audio.type, name: filename}]);
     if (error) { progress.textContent = error; progress.setAttribute('data-state', 'error'); return; }
     const current = new AbortController();
     controller = current;
     update();
-    progress.textContent = 'Transcribing ' + filename + '…';
+    progress.textContent = sourceLabel + ' · Transcribing with ' + modelId + '…';
     progress.setAttribute('data-state', 'busy');
     transcript.textContent = ''; details.textContent = '';
     const start = performance.now();
     try {
       const body = new FormData();
-      body.append('file', audio, filename); body.append('model', model.value);
-      const response = await fetch(root.slice(0, -'/api/v1/compute'.length) + '/v1/audio/transcriptions', {
+      body.append('file', audio, filename); body.append('model', modelId);
+      if (spokenLanguage) body.append('language', spokenLanguage);
+      const response = await fetch(root + '/stt/audio/transcriptions', {
         method: 'POST', body, signal: current.signal, credentials: 'same-origin', cache: 'no-store',
       });
       let value;
@@ -185,7 +211,7 @@ export function mountSpeech({panel, sidebar = panel, root, node, captureOptions 
         transcript.textContent = value.text || 'No speech was recognized.';
         progress.textContent = 'Transcription complete.';
         progress.setAttribute('data-state', 'success');
-        details.textContent = filename + ' · ' + (audio.size / 1024).toFixed(1) + ' KiB · '
+        details.textContent = sourceLabel + ' · Model: ' + modelId + ' · ' + (audio.size / 1024).toFixed(1) + ' KiB · '
           + ((performance.now() - start) / 1000).toFixed(2) + ' s';
       }
     } catch (error) {
@@ -200,27 +226,32 @@ export function mountSpeech({panel, sidebar = panel, root, node, captureOptions 
     onState(state) {
       clearInterval(timer);
       progress.setAttribute('data-state', state === 'idle' ? 'neutral' : 'busy');
-      if (state === 'requesting') progress.textContent = 'Waiting for microphone permission…';
+      if (state === 'requesting') {
+        recordingModel = model.value;
+        recordingLanguage = knownLanguage(recordingModel);
+        progress.textContent = 'Waiting for microphone permission…';
+      }
       if (state === 'recording') {
         recordingStarted = performance.now();
         transcript.textContent = 'Recording…'; details.textContent = '';
         const tick = () => {
           const seconds = Math.floor((performance.now() - recordingStarted) / 1000);
-          progress.textContent = 'Recording · ' + Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0') + ' / 3:00';
+          progress.textContent = 'Recording · ' + Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')
+            + ' / 3:00 · Model: ' + recordingModel;
         };
         tick(); timer = setInterval(tick, 1000);
       }
       if (state === 'stopping') progress.textContent = 'Finishing recording…';
       update();
     },
-    onAudio: transcribe,
+    onAudio: (audio, filename) => transcribe(audio, filename, recordingModel, 'Microphone recording', recordingLanguage),
     onError(message) { if (!disposed) { progress.textContent = message; progress.setAttribute('data-state', 'error'); update(); } },
   });
   function choose(files) {
-    if (controller || capture.state !== 'idle' || disposed) return;
+    if (controller || capture.state !== 'idle' || disposed || !model.value) return;
     const error = audioFileError(files);
     if (error) { progress.textContent = error; progress.setAttribute('data-state', 'error'); return; }
-    transcribe(files[0], files[0].name);
+    transcribe(files[0], files[0].name, model.value, files[0].name);
   }
   input.addEventListener('change', () => { if (input.files.length) choose(input.files); input.value = ''; });
   drop.addEventListener('dragover', event => { event.preventDefault(); if (!input.disabled && event.dataTransfer) event.dataTransfer.dropEffect = 'copy'; });
@@ -235,13 +266,22 @@ export function mountSpeech({panel, sidebar = panel, root, node, captureOptions 
     if (controller) controller.abort();
     else { capture.cancel(); progress.textContent = 'Recording cancelled.'; transcript.textContent = 'No transcript available.'; }
   });
-  const pageHide = () => {
-    const wasRecording = capture.state !== 'idle';
-    capture.cancel(); controller?.abort();
-    if (wasRecording) { progress.textContent = 'Recording cancelled.'; transcript.textContent = 'No transcript available.'; }
-  };
-  window.addEventListener('pagehide', pageHide);
   if (!capture.supported) progress.textContent = 'Microphone recording is unavailable. Use HTTPS or localhost with a supported browser, or choose an audio file.';
   update();
-  return {dispose() { disposed = true; clearInterval(timer); capture.dispose(); controller?.abort(); window.removeEventListener('pagehide', pageHide); }};
+  async function refresh() {
+    if (controller || capture.state !== 'idle') return;
+    try {
+      const {data} = await api('/stt/models');
+      if (disposed || controller || capture.state !== 'idle') return;
+      const previous = model.value, ids = data.map(card => card.id).sort(compareTranscriptionSpeed);
+      model.replaceChildren(...ids.map(id => node('option', transcriptionSpeedRank(id) < 0 ? id + ' · speed unknown' : id, {value: id})));
+      model.value = ids.includes(previous) ? previous : ids[0] || '';
+      progress.textContent = ids.length ? 'Ready.' : 'No transcription models loaded. Load a model in Speech-to-text Configuration.';
+    } catch (error) {
+      if (disposed || controller || capture.state !== 'idle') return;
+      model.replaceChildren(); model.value = ''; progress.textContent = 'Could not read transcription models: ' + error.message;
+    }
+    update();
+  }
+  return {refresh, dispose() { disposed = true; clearInterval(timer); capture.dispose(); controller?.abort(); }};
 }

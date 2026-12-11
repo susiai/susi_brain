@@ -10,6 +10,7 @@ import copy
 import json
 import re
 import time
+import unicodedata
 from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,11 +22,16 @@ from .chat import llm_client
 from .shared.http.errors import ServiceError
 from .shared.http.sse import SSEDecoder
 from .shared.observability.correlation import outbound_headers
-from .shared.http.upstream import bounded_body
+from .shared.http.upstream import MAX_MODELS_BYTES, bounded_body
 from .routing import endpoint_id
 from .config import speech_model_key
-from .tts.speech_service import SpeechSynthesis, WAV_TYPES, voice_key
 from .tts.wav import wav_header, wav_duration
+
+WAV_TYPES = {'audio/wav', 'audio/x-wav', 'audio/wave', 'audio/vnd.wave', 'application/octet-stream'}
+
+def voice_key(value):
+    return ''.join(c for c in unicodedata.normalize('NFD', value).casefold() if not unicodedata.combining(c))
+
 
 PROBE_VERSION = 'compute-calibration-v2'
 VISION_IMAGE = Path(__file__).with_name('chat') / 'fixtures' / 'vision-42.png'
@@ -90,42 +96,62 @@ class ProbeFailure(Exception):
 class EndpointCalibration:
     def __init__(self, chat, *, clock=None):
         self.chat = chat
-        self.settings = chat.settings
         self.clock = clock or time.monotonic
         self.endpoints = {endpoint_id(endpoint): endpoint for endpoint in chat.endpoints}
         self.results = chat.routing.measurements
-        self.speech = SpeechSynthesis(chat)
         self.run = None
         self.task = None
 
+    @property
+    def settings(self):
+        return self.chat.settings
+
+    async def describe(self, endpoint, model):
+        """Read only Ollama's bounded /api/show metadata, preserving a deployment prefix."""
+        if not endpoint.url.endswith('/v1'):
+            raise ServiceError(503, 'speech_metadata_unavailable', 'Ollama requires an API base ending in /v1.')
+        try:
+            async def read():
+                async with self.chat.client.stream('POST', endpoint.url[:-3] + '/api/show',
+                        json={'model': model}, headers={**outbound_headers(), **endpoint.authorization_headers()},
+                        timeout=self.settings.model_probe_timeout_seconds) as response:
+                    if response.status_code == 404:
+                        raise ServiceError(503, 'speech_model_missing', f'Ollama could not find speech model {model}.')
+                    if response.status_code != 200:
+                        raise ServiceError(503, 'speech_metadata_unavailable',
+                                           f'Ollama /api/show returned HTTP {response.status_code}.')
+                    value = json.loads(await bounded_body(response, MAX_MODELS_BYTES))
+                    if not isinstance(value, dict) or not isinstance(value.get('capabilities'), list):
+                        raise ValueError()
+                    if 'speech' not in value['capabilities']:
+                        raise ServiceError(503, 'not_speech_model', 'The model does not advertise speech synthesis.')
+                    voices = value.get('voices', ['default'])
+                    if (not isinstance(voices, list) or len(voices) > 1024 or any(not isinstance(voice, str)
+                            or not voice.strip() or len(voice) > 256
+                            or any(ord(c) < 32 or ord(c) == 127 for c in voice) for voice in voices)):
+                        raise ValueError()
+                    return {'voices': list(dict.fromkeys(['default', *voices])), 'formats': ['wav'],
+                            'sample_rate': 24000, 'channels': 1, 'sample_width': 2}
+            return await asyncio.wait_for(read(), self.settings.model_probe_timeout_seconds)
+        except (httpx.TimeoutException, TimeoutError):
+            raise ServiceError(503, 'speech_metadata_timeout', 'Ollama timed out reading the speech model metadata.') from None
+        except httpx.HTTPError:
+            raise ServiceError(503, 'speech_metadata_unavailable', 'Could not connect to Ollama to read the speech model metadata.') from None
+        except (ValueError, RecursionError):
+            raise ServiceError(503, 'speech_metadata_invalid', 'Ollama returned invalid speech model metadata.') from None
+
     def speech_targets(self):
-        """Use configured Ollama routes whose calibration endpoint has the same credentials."""
-        if self.settings.tts is None:
-            return dict.fromkeys(self.endpoints, self.settings.speech_models)
-        pool = {e.url: e for e in self.settings.tts.endpoints if e.provider == 'ollama'}
+        """Legacy speech entries identify models for explicit endpoint calibration only."""
         targets = {}
         for key, endpoint in self.endpoints.items():
-            source = pool.get(endpoint.url)
-            if source is None or source.authorization_headers() != endpoint.authorization_headers():
-                targets[key] = []
-                continue
-            chat_names = {endpoint.model_key(m.name) for group in ('smart', 'small')
-                          for m in self.settings.chat_models(group, endpoint)}
-            targets[key] = [m for m in self.settings.tts.models if (m.endpoints is None or endpoint.url in m.endpoints)
-                            and endpoint.model_key(m.name) not in chat_names]
+            chat_names = {endpoint.model_key(model.name) for group in ('smart', 'small')
+                          for model in self.settings.chat_models(group, endpoint)}
+            targets[key] = [model for model in self.settings.speech_models
+                            if endpoint.provider == 'ollama' and endpoint.model_key(model.name) not in chat_names]
         return targets
 
     def snapshot(self):
-        if self.settings.tts is None:
-            speech_models = [model.model_dump(exclude={'realtime_voices'}) for model in self.settings.speech_models]
-        else:
-            scoped = {}
-            for key, routes in self.speech_targets().items():
-                for model in routes:
-                    entry = scoped.setdefault(model.name, {'name': model.name, 'voice': model.voice, 'endpoints': []})
-                    if self.endpoints[key].url not in entry['endpoints']:
-                        entry['endpoints'].append(self.endpoints[key].url)
-            speech_models = list(scoped.values())
+        speech_models = [model.model_dump(include={'name', 'voice'}) for model in self.settings.speech_models]
         return copy.deepcopy({
             'probe_version': PROBE_VERSION,
             'storage': 'process-local; replaced by each new run; cleared on restart',
@@ -196,7 +222,6 @@ class EndpointCalibration:
 
     async def close(self):
         await self.cancel()
-        await self.speech.local_model.close()
 
     def _finish(self, state, error=None):
         self.run.update(state=state, phase=state, finished_at=now(), current=None, error_code=error)
@@ -224,7 +249,7 @@ class EndpointCalibration:
         record['checks'] = {step: record['checks']['availability'].copy() for step in ('availability', 'speech', 'speed')}
 
     async def _speech_availability(self, endpoint, record):
-        description = record['speech'] or await self.speech.describe(endpoint, record['model'])
+        description = record['speech'] or await self.describe(endpoint, record['model'])
         record['speech'] = description
         return any(voice_key(voice) == voice_key(record['voice']) for voice in description['voices'])
 
@@ -302,7 +327,7 @@ class EndpointCalibration:
                     elif record['listed'] and not any(target.casefold() == value.name.casefold()
                             for group in ('smart', 'small') for value in self.settings.chat_models(group)):
                         try:
-                            description = await self.speech.describe(endpoint, model)
+                            description = await self.describe(endpoint, model)
                         except ServiceError:
                             pass  # Non-Ollama servers and ordinary chat models retain their existing chat probes.
                         else:

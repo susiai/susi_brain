@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,13 +22,6 @@ from src.monitoring_api import ACTIVE, CHAT_REQUESTS, HISTOGRAM, LOG
 PREFIX = '/api/v1/compute'
 MONITOR = PREFIX + '/monitoring'
 CHAT_LOG = MONITOR + '/chat-requests'
-
-
-@pytest.fixture(autouse=True)
-def clean_environment(monkeypatch):
-    for name in os.environ:
-        if name.startswith(('SUSI_COMPUTE_', 'SUSI_SERVER_')) or name in {'OPENAI_API_KEY', 'SUSI_API_KEY'}:
-            monkeypatch.delenv(name)
 
 
 class Clock:
@@ -54,6 +46,45 @@ def finish(monitor, record, *, status=200, error=None):
     monitor.response_started(record, {'status': status})
     monitor.sent_body(record, {'body': b'ok'})
     monitor.finish(record, error)
+
+
+def test_workload_tracks_each_area_without_counting_its_own_polls(tmp_path, monkeypatch):
+    settings = ComputeSettings(endpoints=[], tts={'endpoints': [], 'models': []}, data_path=tmp_path / 'files')
+    def unexpected(request):
+        pytest.fail(f'Dashboard contacted provider {request.url.path}')
+
+    app = create_compute_app(settings, chat_transport=httpx.MockTransport(unexpected))
+    with TestClient(app, root_path='/proxy') as client:
+        path = '/proxy' + MONITOR + '/workload'
+        assert client.get('/proxy/dashboard.html').is_success
+        assert client.post('/proxy/v1/audio/transcriptions').status_code == 400
+        assert client.get('/proxy' + PREFIX + '/data/search').status_code == 404
+        assert client.post('/proxy' + PREFIX + '/data/search', json={'file': 'private.jsonl', 'query': 'private-query'}).status_code == 404
+        assert client.get('/proxy' + MONITOR + '/histogram').is_success
+        active = begin(app.state.request_monitor, CHAT_COMPLETIONS_PATH)
+        try:
+            response = client.get(path)
+            assert response.headers['cache-control'] == 'no-store'
+            view = response.json()
+            counts = view['areas']
+            assert counts['interface']['finished'] == 1
+            assert counts['chat']['active'] == 1
+            for area in ('files', 'search', 'transcription'):
+                assert counts[area] == {'active': 0, 'finished': 1, 'failed': 1}
+            assert counts['monitoring'] == dict.fromkeys(('active', 'finished', 'failed'), 0)
+            assert view['transcription_mode'] == 'local' and view['synthesis_mode'] == 'disabled'
+            assert view['calibration_phase'] == 'idle' and view['model_reservations'] == 0
+            assert 'private' not in response.text
+        finally:
+            finish(app.state.request_monitor, active)
+
+        def unavailable():
+            raise OSError('Host statistics unavailable')
+        monkeypatch.setattr('src.workload_api.host_utilization', unavailable)
+        view = client.get(path).json()
+        assert view['host'] is None
+        assert view['areas']['chat'] == {'active': 0, 'finished': 1, 'failed': 0}
+        assert view['areas']['monitoring'] == counts['monitoring']
 
 
 @pytest.mark.parametrize('root_path', ['', '/proxy'])
@@ -113,7 +144,8 @@ def test_monitoring_apis_track_their_own_reads_and_match_swagger_schemas():
         for suffix in ('/active', '/requests', '/histogram', '/chat-requests'):
             operation = schema['paths'][MONITOR + suffix]['get']
             assert 'application/json' in operation['responses']['200']['content']
-            assert 'application/problem+json' in operation['responses']['422']['content']
+            assert operation['responses']['422'] == {'$ref': '#/components/responses/Problem422'}
+        assert 'application/problem+json' in schema['components']['responses']['Problem422']['content']
 
 
 def test_cors_preflight_is_counted_even_before_correlation_or_routing():
@@ -601,3 +633,83 @@ def test_time_search_boundaries_match_the_displayed_completion_timestamp():
         assert len(client.get(MONITOR + '/requests', params=params).json()['requests']) == 1
         params = {'q': 'boundary-request', 'until': row['finished_at']}
         assert client.get(MONITOR + '/requests', params=params).json()['requests'] == []
+
+
+def test_monitoring_serves_through_persistent_disk_error_and_shutdown(tmp_path, monkeypatch, caplog):
+    import errno
+
+    directory = tmp_path / 'unavailable'
+    directory.write_text('The configured log directory cannot be opened.')
+    settings = ComputeSettings(request_log_directory=directory, request_log_capacity=2)
+    app = create_compute_app(settings)
+    store = app.state.request_monitor.log_store
+    with TestClient(app) as client:
+        for _ in range(4):
+            assert client.get(PREFIX + '/health/live').is_success
+        report = client.get(MONITOR + '/requests').json()
+        assert report['partial'] and report['storage'] == 'process-local'
+        assert report['log_status']['error'] == 'archive_unavailable'
+        assert report['retained_requests'] == 4 and len(report['requests']) == 4
+        assert app.state.request_monitor.activity()['totals']['active'] == 0
+        directory.unlink()
+        store.flush()
+        assert store.metadata()['error'] is None and store.metadata()['storage'] == 'daily-jsonl'
+        def full(*_):
+            raise OSError(errno.ENOSPC, 'private disk detail')
+        monkeypatch.setattr(store, '_append', full)
+        assert client.get(PREFIX + '/health/live').is_success
+    assert 'Final daily log flush failed' in caplog.text and 'private disk detail' not in caplog.text
+    assert store.metadata()['error'] == 'append_failed'
+    assert store.metadata()['buffered_entries'] == 1 and not store.thread.is_alive()
+    with TestClient(create_compute_app(settings)) as client:
+        assert client.get(MONITOR + '/histogram').json()['totals']['requests'] == 5
+
+
+def test_read_failure_returns_partial_history_and_live_histogram(tmp_path, monkeypatch):
+    app = create_compute_app(ComputeSettings(request_log_directory=tmp_path / 'logs', request_log_capacity=2))
+    store = app.state.request_monitor.log_store
+    with TestClient(app) as client:
+        for i in range(4):
+            client.get(PREFIX + '/health/live', headers={'X-Request-ID': f'sample-{i}'})
+        store.flush()
+        with monkeypatch.context() as patch:
+            def failed(*_):
+                raise OSError('internal device path')
+            patch.setattr(store, '_reverse', failed)
+            response = client.get(MONITOR + '/requests', params={'q': 'sample'})
+            assert response.status_code == 200 and 'internal device path' not in response.text
+            page = response.json()
+            assert page['partial'] and page['log_status']['read_error']
+            assert [r['request_id'] for r in page['requests']] == ['sample-3', 'sample-2']
+            assert client.get(MONITOR + '/histogram').json()['totals']['requests'] == 5
+        page = client.get(MONITOR + '/requests', params={'q': 'sample'}).json()
+        assert not page['partial'] and not page['log_status']['read_error']
+        assert len(page['requests']) == 4
+
+
+def test_stalled_archive_restore_allows_live_requests_and_shutdown(tmp_path, monkeypatch):
+    from threading import Event
+    from src.shared.observability import daily_log
+
+    monkeypatch.setattr(daily_log, 'STARTUP_TIMEOUT', .1)
+    monkeypatch.setattr(daily_log, 'CLOSE_TIMEOUT', .1)
+    app = create_compute_app(ComputeSettings(request_log_directory=tmp_path / 'logs'))
+    store = app.state.request_monitor.log_store
+    original = store._paths
+    entered, release = Event(), Event()
+    def stalled():
+        entered.set()
+        assert release.wait(5)
+        return original()
+    monkeypatch.setattr(store, '_paths', stalled)
+    try:
+        with TestClient(app) as client:
+            assert entered.is_set()
+            assert client.get(PREFIX + '/health/live').is_success
+            assert client.get(MONITOR + '/requests').json()['partial']
+            assert app.state.request_monitor.histogram()['totals']['requests'] == 2
+        assert store.thread.is_alive()
+    finally:
+        release.set()
+        store.thread.join(3)
+    assert not store.thread.is_alive() and store.metadata()['buffered_entries'] == 0

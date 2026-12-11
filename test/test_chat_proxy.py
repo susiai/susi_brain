@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,13 +20,6 @@ from src.routing import endpoint_id
 CONNECTIONS = '/api/v1/compute/chat/connections'
 
 
-@pytest.fixture(autouse=True)
-def clean_environment(monkeypatch):
-    for name in os.environ:
-        if name.startswith(('SUSI_COMPUTE_', 'SUSI_SERVER_')) or name in {'OPENAI_API_KEY', 'SUSI_API_KEY'}:
-            monkeypatch.delenv(name)
-
-
 def app_for(handler, **changes):
     values = {'endpoints': ['first:11434', 'second:8080'],
               'smart': ['smart-primary', 'smart-fallback'], 'small': ['small-model']}
@@ -41,6 +33,49 @@ def chat(model='small', **options):
 
 def inventory(names):
     return httpx.Response(200, json={'data': [{'id': name} for name in names]})
+
+
+@pytest.mark.parametrize(('options', 'effort'), [
+    ({'reasoning_effort': 'none', 'reasoning': {'enabled': False}}, 'none'),
+    ({'reasoning_effort': 'none', 'reasoning': {'enabled': False, 'effort': 'none'}}, 'none'),
+    ({'reasoning': {'enabled': True}}, 'medium'),
+    ({'reasoning': {'enabled': False}}, 'none'),
+    ({'reasoning_effort': 'medium', 'reasoning': {'effort': 'low'}}, 'low'),
+])
+@pytest.mark.parametrize('provider', ['ollama', 'openai'])
+def test_chat_stream_sends_effective_thinking_setting(provider, options, effort):
+    def handler(request):
+        if request.method == 'GET':
+            return inventory(['small-model'])
+        payload = json.loads(request.content)
+        expected = chat('small-model', stream=True, stream_options={'include_usage': True}, **options)
+        if provider == 'ollama':
+            del expected['reasoning']
+            expected['reasoning_effort'] = effort
+        assert payload == expected
+        return httpx.Response(200, headers={'Content-Type': 'text/event-stream'}, text='data: [DONE]\n\n')
+
+    endpoint = {'url': 'http://chat.example/v1', 'provider': provider}
+    with TestClient(app_for(handler, endpoints=[endpoint])) as client:
+        response = client.post('/v1/chat/completions', json=chat(stream=True, **options))
+        assert response.status_code == 200 and '[DONE]' in response.text
+
+
+def test_remote_chat_model_list_exposes_only_completion_aliases():
+    def unexpected(request):
+        pytest.fail(f'Chat model discovery contacted a provider: {request.url.path}')
+
+    with TestClient(app_for(unexpected), root_path='/brain') as client:
+        response = client.get('/brain/v1/models')
+        assert response.status_code == 200
+        assert response.json() == {'object': 'list', 'data': [
+            {'id': alias, 'object': 'model', 'created': 0, 'owned_by': 'susi-brain'}
+            for alias in ('small', 'smart')
+        ]}
+        for audio_id in ('whisper-1', 'pocket-tts', 'tts-1'):
+            rejected = client.post('/brain/v1/chat/completions', json=chat(audio_id))
+            assert rejected.status_code == 400
+            assert rejected.json()['error']['code'] == 'invalid_model'
 
 
 def test_group_priority_live_availability_and_transparent_forwarding():
@@ -350,6 +385,7 @@ def backend(names, *, prefix='/v1', api_key=None):
         worker.join(timeout=5)
 
 
+@pytest.mark.usefixtures("loopback_listener")
 def test_real_http_servers_route_both_groups_and_pool_stops_cleanly():
     with backend(['small-model']) as (first, first_calls), backend(['smart-model']) as (second, second_calls):
         settings = ComputeSettings(endpoints=[first, second], small=['small-model'], smart=['smart-model'])
@@ -516,8 +552,8 @@ def measurements(app, values):
 
 
 @pytest.mark.parametrize('alias,rankings,samples,expected', [
-    ('smart', [100, 10], [('first', 'preferred', 5, 1), ('second', 'fallback', 100, .1)], ('first', 'preferred')),
-    ('smart', [10, 100], [('first', 'preferred', 100, .1), ('second', 'fallback', 5, 1)], ('second', 'fallback')),
+    ('smart', [100, 10], [('first', 'preferred', 5, 1), ('second', 'fallback', 100, .1)], ('second', 'fallback')),
+    ('smart', [10, 100], [('first', 'preferred', 100, .1), ('second', 'fallback', 5, 1)], ('first', 'preferred')),
     ('smart', [50, 50], [('first', 'preferred', 5, .1), ('second', 'fallback', 50, 1)], ('second', 'fallback')),
     ('small', [100, 10], [('first', 'preferred', 5, .1), ('second', 'fallback', 50, 1)], ('second', 'fallback')),
     ('small', [0, 0], [('first', 'preferred', 10, 1), ('second', 'fallback', 10, .1)], ('second', 'fallback')),
@@ -618,7 +654,7 @@ def test_concurrent_streams_balance_load_before_ranking_and_speed_and_hold_count
                 transport=httpx.ASGITransport(app), base_url='http://compute') as client:
             tasks, streams = [], []
             try:
-                for index, expected in enumerate(('first', 'second', 'first')):
+                for index, expected in enumerate(('first', 'second')):
                     tasks.append(asyncio.create_task(client.post('/v1/chat/completions', json=chat(alias, stream=True))))
                     host, headers, stream = await asyncio.wait_for(calls.get(), 2)
                     assert host == expected
@@ -630,18 +666,23 @@ def test_concurrent_streams_balance_load_before_ranking_and_speed_and_hold_count
                     headers.set()
                     await asyncio.wait_for(stream.started.wait(), 2)
                     streams.append(stream)
+                busy = await client.post('/v1/chat/completions', json=chat(alias, stream=True))
+                assert busy.status_code == 503 and busy.headers['Retry-After'] == '1'
+                assert busy.json()['error']['code'] == 'providers_busy' and calls.empty()
                 assert [endpoint['models'] for endpoint in snapshot['endpoints']] == [
-                    {'small-model': 2}, {'fallback-model': 1}]
+                    {'small-model': 1}, {'fallback-model': 1}]
+                workload = (await client.get('/api/v1/compute/monitoring/workload')).json()
+                assert workload['areas']['chat']['active'] == 2 and workload['model_reservations'] == 2
                 streams[0].finish.set()
                 assert (await asyncio.wait_for(tasks[0], 2)).status_code == 200
-                assert (await client.get(CONNECTIONS)).json()['active_connections'] == 2
-                tasks[2].cancel()
-                await asyncio.gather(tasks[2], return_exceptions=True)
                 assert (await client.get(CONNECTIONS)).json()['active_connections'] == 1
                 streams[1].finish.set()
                 await asyncio.wait_for(tasks[1], 2)
                 final = (await client.get(CONNECTIONS)).json()
                 assert final['active_connections'] == 0
+                workload = (await client.get('/api/v1/compute/monitoring/workload')).json()
+                assert workload['areas']['chat']['active'] == workload['model_reservations'] == 0
+                assert workload['areas']['chat']['finished'] == 3
                 assert all(endpoint['models'] == {} for endpoint in final['endpoints'])
                 assert all(stream.closed for stream in streams)
             finally:
@@ -651,7 +692,7 @@ def test_concurrent_streams_balance_load_before_ranking_and_speed_and_hold_count
     asyncio.run(scenario())
 
 
-def test_category_prefers_idle_models_on_the_same_endpoint_and_reports_live_and_routed_counts():
+def test_endpoint_reservation_is_shared_across_models_and_groups():
     async def scenario():
         calls = asyncio.Queue()
         async def handler(request):
@@ -666,19 +707,21 @@ def test_category_prefers_idle_models_on_the_same_endpoint_and_reports_live_and_
                 transport=httpx.ASGITransport(app), base_url='http://compute') as client:
             tasks = []
             try:
-                for alias, expected in [('smart', 'quality'), ('smart', 'shared'), ('small', 'shared')]:
-                    tasks.append(asyncio.create_task(client.post('/v1/chat/completions', json=chat(alias, stream=True))))
-                    model, stream = await asyncio.wait_for(calls.get(), 2)
-                    assert model == expected
-                    await asyncio.wait_for(stream.started.wait(), 2)
+                tasks.append(asyncio.create_task(client.post('/v1/chat/completions', json=chat('smart', stream=True))))
+                model, stream = await asyncio.wait_for(calls.get(), 2)
+                assert model == 'quality'
+                await asyncio.wait_for(stream.started.wait(), 2)
+                for alias in ('smart', 'small'):
+                    assert (await client.post('/v1/chat/completions', json=chat(alias))).status_code == 503
+                assert calls.empty()
                 active = (await client.get(CONNECTIONS)).json()
-                assert active['endpoints'][0]['models'] == {'quality': 1, 'shared': 2}
+                assert active['endpoints'][0]['models'] == {'quality': 1}
                 overview = '/api/v1/compute/monitoring/models'
                 rows = {row['model']: row for row in (await client.get(overview)).json()['models']}
-                assert (rows['shared']['active_requests'], rows['shared']['routed_requests']) == (2, 2)
+                assert (rows['shared']['active_requests'], rows['shared']['routed_requests']) == (0, 0)
                 assert (rows['quality']['active_requests'], rows['quality']['routed_requests']) == (1, 1)
                 assert {c['selector'] for c in rows['shared']['categories']} == {'smart', 'small'}
-                assert rows['shared']['endpoint_active_requests'] == 3
+                assert rows['shared']['endpoint_active_requests'] == 1
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -690,7 +733,7 @@ def test_category_prefers_idle_models_on_the_same_endpoint_and_reports_live_and_
                 assert (await client.get(CONNECTIONS)).json()['active_connections'] == 0
                 rows = (await client.get(overview)).json()['models']
                 assert all(row['active_requests'] == row['endpoint_active_requests'] == 0 for row in rows)
-                assert {row['model']: row['routed_requests'] for row in rows} == {'quality': 2, 'shared': 2}
+                assert {row['model']: row['routed_requests'] for row in rows} == {'quality': 2, 'shared': 0}
             finally:
                 for task in tasks:
                     task.cancel()
@@ -783,6 +826,7 @@ def test_endpoint_base_url_duplicates_are_rejected_across_forms():
         ComputeSettings(endpoints=['localhost:80', {'url': 'http://LOCALHOST/v1/'}])
 
 
+@pytest.mark.usefixtures("loopback_listener")
 def test_real_authenticated_http_discovery_and_chat_preserve_api_prefix():
     with backend(['provider/smart-model'], prefix='/provider/api/v1', api_key='integration-test-key') as (address, calls):
         settings = ComputeSettings(endpoints=[{

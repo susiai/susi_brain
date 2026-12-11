@@ -1,148 +1,161 @@
+"""Admit bounded multipart requests to supervised local transcription workers."""
+
 import asyncio
-import io
-import json
-import tempfile
-import wave
+from tempfile import NamedTemporaryFile
 
-import httpx
-import requests
-from fastapi import File, Form, Request, UploadFile
-from fastapi.responses import JSONResponse
-from requests_toolbelt.multipart.encoder import MultipartEncoder
+from fastapi import Request
+from fastapi.exceptions import RequestValidationError
+from starlette.datastructures import UploadFile
+from starlette.requests import ClientDisconnect
 
-from ..shared.observability.correlation import outbound_headers
-from ..routing import audio_target, endpoint_id
-from ..shared.http.upstream import bounded_body, MAX_RESPONSE_BYTES, proxy_error, provider_error
-from ..config import MODEL_ALIASES
+from ..performance import MovingAverage
+from ..readiness import InferenceResult
+from ..shared.http.errors import ServiceError
+from ..shared.http.upstream import proxy_error
+from . import upload
+from .local import ModelFiles
+from .registry import TranscriptionRegistry
 
-CLOUD_MODEL = 'gpt-transcribe'
-MAX_CLOUD_AUDIO_BYTES = 25_000_000
+FORMATS = ('json', 'text', 'verbose_json', 'srt', 'vtt')
 
 
-def transcribe_cloud(file, key):
-    audio = file.file.read(MAX_CLOUD_AUDIO_BYTES + 1)
-    if len(audio) > MAX_CLOUD_AUDIO_BYTES:
-        return proxy_error(413, 'audio_too_large', 'Cloud transcription supports audio files up to 25 MB.')
-    payload = MultipartEncoder(fields={
-        'file': (file.filename, io.BytesIO(audio), file.content_type or 'application/octet-stream'),
-        'model': CLOUD_MODEL,
-    })
+def transcription_options(form):
+    if not isinstance(form.get('file'), UploadFile):
+        raise ServiceError(400, 'missing_file', 'Choose an audio file to transcribe.')
+    output = form.get('response_format') or 'json'
+    if output not in FORMATS:
+        raise ServiceError(400, 'invalid_format', 'Choose json, text, verbose_json, srt or vtt.')
+    granularities = form.getlist('timestamp_granularities[]')
+    if granularities and (output != 'verbose_json' or set(granularities) - {'segment', 'word'}):
+        raise ServiceError(400, 'invalid_timestamps', 'Use segment or word timestamps with verbose_json.')
     try:
-        response = requests.post('https://api.openai.com/v1/audio/transcriptions', data=payload,
-            headers={'Authorization': 'Bearer ' + key, 'Content-Type': payload.content_type},
-            timeout=120, allow_redirects=False)
-        if 300 <= response.status_code < 400:
-            return proxy_error(502, 'upstream_redirect', 'The transcription service returned a redirect.')
-        headers = {'Retry-After': response.headers['Retry-After']} if 'Retry-After' in response.headers else {}
-        if not 200 <= response.status_code < 300:
-            return provider_error(response)
-        return JSONResponse({'text': response.json()['text']}, status_code=response.status_code, headers=headers)
-    except requests.Timeout:
-        return proxy_error(504, 'upstream_timeout', 'The transcription service timed out.')
-    except (requests.RequestException, ValueError, KeyError, TypeError):
-        return proxy_error(502, 'upstream_unavailable', 'The transcription service did not return a JSON response.')
+        temperature = float(form.get('temperature') or 0)
+        if not 0 <= temperature <= 1:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise RequestValidationError([]) from None
+    options = {}
+    if language := form.get('language'):
+        options['language'] = language
+    if prompt := form.get('prompt'):
+        options['initial_prompt'] = prompt
+    if temperature:
+        options['temperature'] = temperature
+    if 'word' in granularities:
+        options['word_timestamps'] = True
+    return options, output, granularities or ['segment']
+
+
+async def until_disconnect(request, job):
+    # The multipart parser has consumed the full body. No other task reads receive.
+    async def watch_connection():
+        while True:
+            if (await request.receive())['type'] == 'http.disconnect':
+                return
+
+    work = asyncio.create_task(job)
+    disconnect = asyncio.create_task(watch_connection())
+    try:
+        done, _ = await asyncio.wait((work, disconnect), return_when=asyncio.FIRST_COMPLETED)
+        if work in done:
+            return work.result()
+        raise ClientDisconnect()
+    finally:
+        for task in (work, disconnect):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(work, disconnect, return_exceptions=True)
 
 
 class VoiceTranscription:
+    def __init__(self, directory, settings):
+        self.settings = settings
+        self.registry = TranscriptionRegistry(ModelFiles(directory, settings.data_path),
+                                              settings.transcription_load_timeout_seconds)
+        self.lock = asyncio.Lock()
+        self.admitted = 0
+        self.performance = {}
 
-    def __init__(self, chat):
-        self.chat = chat
-
-    async def post(self, request: Request, file: UploadFile | None = File(default=None),
-             model: str = Form(default="small")):
-        if model not in MODEL_ALIASES:
-            return proxy_error(400, 'invalid_model', 'Choose model small or smart.')
-        if file is None:
-            return proxy_error(400, 'missing_file', 'Choose an audio file to transcribe.')
-        settings = self.chat.settings
-        if settings.stt is not None:
-            routes = settings.active_audio_models('stt')
-            if not routes:
-                return proxy_error(503, 'model_unavailable', 'No transcription model is enabled.')
-            return await self.proxy(request, file, routes, model)
-        name = getattr(settings.builtin_transcription, model)
-        request.state.compute_target = {'group': model, 'model': name}
-        return await asyncio.to_thread(self.local_or_cloud, file, name, settings.openai_api_key.get_secret_value())
-
-    async def proxy(self, request, file, routes, public_model):
-        settings, routing = self.chat.settings, self.chat.routing
-        audio = await file.read(MAX_CLOUD_AUDIO_BYTES + 1)
-        if len(audio) > MAX_CLOUD_AUDIO_BYTES:
-            return proxy_error(413, 'audio_too_large', 'Provider transcription supports audio files up to 25 MB.')
-        if self.chat.client is None:
-            return proxy_error(503, 'transcription_unavailable', 'The transcription transport has not started.')
-        target = await audio_target(self.chat, settings, routing, 'stt', routes)
-        if target is None:
-            return proxy_error(503, 'transcription_unavailable', 'No configured endpoint offers this transcription model.')
-        endpoint, model, _, connection = target
-        request.state.compute_target = {'group': public_model, 'endpoint_id': endpoint_id(endpoint), 'model': model}
+    async def post(self, request: Request):
         try:
-            async with asyncio.timeout(settings.speech_timeout_seconds):
-                async with self.chat.client.stream('POST', endpoint.url + '/audio/transcriptions',
-                        headers={**outbound_headers(), **endpoint.authorization_headers()},
-                        data={'model': model}, files={'file': (file.filename or 'audio', audio,
-                        file.content_type or 'application/octet-stream')},
-                        timeout=settings.speech_timeout_seconds) as response:
-                    if 300 <= response.status_code < 400:
-                        return proxy_error(502, 'upstream_redirect', 'The transcription service returned a redirect.')
-                    if not response.is_success:
-                        return provider_error(response)
-                    value = json.loads(await bounded_body(response, MAX_RESPONSE_BYTES))
-                    if not isinstance(value, dict) or not isinstance(value.get('text'), str):
-                        raise ValueError('Expected transcript text.')
-                    headers = {}
-                    if 'Retry-After' in response.headers:
-                        headers['Retry-After'] = response.headers['Retry-After']
-                    return JSONResponse({'text': value['text']}, status_code=response.status_code, headers=headers)
-        except (httpx.TimeoutException, TimeoutError):
-            return proxy_error(504, 'upstream_timeout', 'The selected transcription server timed out.')
-        except (ValueError, RecursionError, httpx.HTTPError):
-            return proxy_error(502, 'upstream_unavailable', 'The transcription service did not return a valid JSON response.')
+            length = request.headers.get('content-length')
+            if length is not None:
+                if not length.isascii() or not length.isdecimal() or len(length) > 20:
+                    raise ServiceError(400, 'invalid_content_length', 'Invalid Content-Length.')
+                if int(length) > upload.MAX_FILE_BYTES + upload.MAX_OVERHEAD_BYTES:
+                    raise upload.too_large()
+            if self.admitted >= 1 + self.settings.transcription_max_waiting:
+                raise ServiceError(429, 'transcription_overloaded', 'All transcription slots are occupied. Retry later.')
+            if request.headers.get('content-type', '').partition(';')[0].strip().lower() != 'multipart/form-data':
+                raise ServiceError(400, 'missing_file', 'Choose an audio file to transcribe.')
+            self.admitted += 1
+            try:
+                return await self.receive_and_run(request)
+            finally:
+                self.admitted -= 1
+        except ClientDisconnect:
+            return proxy_error(499, 'client_disconnected', 'The client disconnected.')
+        except ServiceError as exc:
+            response = proxy_error(exc.status, exc.code, exc.detail)
+            if exc.status == 429:
+                response.headers['Retry-After'] = '1'
+            return response
+
+    async def receive_and_run(self, request):
+        with NamedTemporaryFile() as recording:
+            try:
+                async with asyncio.timeout(self.settings.transcription_upload_timeout_seconds):
+                    form = await upload.RecordingParser(request, recording).parse()
+            except TimeoutError:
+                raise ServiceError(408, 'upload_timeout', 'The transcription upload deadline expired.') from None
+            args = transcription_options(form)
+            model = form.get('model')
+            self.require_worker(request, model)
+            request.state.compute_target = {'group': 'transcription', 'model': model}
+            return await until_disconnect(request, self.run(request, model, recording.name, args))
+
+    def require_worker(self, request, model):
+        worker = self.registry.models.get(model)
+        if worker is None:
+            if model in request.app.state.settings.stt.root:
+                raise ServiceError(503, 'model_unavailable', 'This transcription model is not ready.')
+            raise ServiceError(400, 'invalid_model', 'Supply a loaded model ID from the transcription catalogue.')
+        return worker
+
+    async def run(self, request, model, path, args):
+        try:
+            async with asyncio.timeout(self.settings.transcription_queue_timeout_seconds):
+                await self.lock.acquire()
+        except TimeoutError:
+            raise ServiceError(429, 'transcription_queue_timeout', 'The transcription queue deadline expired. Retry later.') from None
+        try:
+            # Resolve again after waiting: an operator may have unloaded the model.
+            worker = self.require_worker(request, model)
+            previous = self.registry.inference_results.get(model)
+            if not worker.loaded and previous and previous.success:
+                self.registry.inference_results.pop(model)
+            try:
+                async with asyncio.timeout(self.settings.transcription_timeout_seconds):
+                    response = await worker.infer(path, *args, self.settings.transcription_max_audio_seconds)
+            except TimeoutError:
+                error = ServiceError(504, 'transcription_timeout', 'The transcription deadline expired. Retry the request.')
+                self.record_failure(model, worker, error)
+                raise error from None
+            except ServiceError as exc:
+                self.record_failure(model, worker, exc)
+                raise
+            if self.registry.models.get(model) is worker:
+                if response.status_code < 400:
+                    self.performance.setdefault(model, MovingAverage()).observe(getattr(response, 'audio_rate', None))
+                    self.registry.inference_results[model] = InferenceResult(success=True)
+                    self.registry.errors.pop(model, None)
+                elif response.status_code >= 500:
+                    self.record_failure(model, worker, ServiceError(response.status_code, 'transcription_failed',
+                                                                   f'Transcription returned HTTP {response.status_code}.'))
+            return response
         finally:
-            connection.release()
+            self.lock.release()
 
-    @staticmethod
-    def local_or_cloud(file, model_name, openai_api_key):
-        if model_name == CLOUD_MODEL:
-            if not openai_api_key:
-                return proxy_error(401, 'missing_api_key', 'Configure an OpenAI key or use a local transcription model.')
-            return transcribe_cloud(file, openai_api_key)
-
-        audio_data = file.file.read()
-        result = {}
-
-        # check the required technology (whisper or vosk)
-        if model_name in {'tiny', 'base', 'small', 'medium', 'large'}:
-
-            # Load the offline model (it is loaded directly from the internet)
-            import whisper
-            model = whisper.load_model(model_name)
-
-            # Save the received audio file temporarily to disk
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as temp_audio_file:
-                temp_audio_file.write(audio_data)
-                temp_audio_file.flush()
-
-                # Transcribe using the offline model
-                result = model.transcribe(temp_audio_file.name)
-
-            result = {'text': result['text']}
-
-        if model_name in {'en-us', 'de'}:
-            # use vosk transcriptions
-
-            wf = wave.open(io.BytesIO(audio_data), "rb")
-            if wf.getnchannels() != 1 or wf.getsampwidth() != 2 or wf.getcomptype() != "NONE":
-                return {'error': 'Audio file must be WAV format mono PCM.'}
-
-            from vosk import Model, KaldiRecognizer
-            rec = KaldiRecognizer(Model(model_name), wf.getframerate())
-            rec.SetWords(True)
-            segments = []
-            while chunk := wf.readframes(4000):
-                if rec.AcceptWaveform(chunk):
-                    segments.append(json.loads(rec.Result()).get('text', ''))
-            segments.append(json.loads(rec.FinalResult()).get('text', ''))
-            result = {'text': ' '.join(filter(None, segments))}
-
-        return result
+    def record_failure(self, model, worker, error):
+        if self.registry.models.get(model) is worker:
+            self.registry.inference_results[model] = InferenceResult(success=False, code=error.code, detail=error.detail)

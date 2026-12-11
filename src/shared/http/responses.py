@@ -36,7 +36,11 @@ def problem_response(status, code, detail, path, correlation_id=None):
 
 
 def problem_responses(*statuses):
-    return {status: {
+    responses = {status: {
         "description": HTTPStatus(status).phrase,
         "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}},
     } for status in statuses}
+    for status in (429, 503):
+        if status in responses:
+            responses[status]["headers"] = {"Retry-After": {"schema": {"type": "string", "const": "1"}}}
+    return responses

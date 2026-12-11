@@ -8,7 +8,16 @@ version = "0.1.0"
 description = "Independent SUSI Compute service and shared application foundations"
 readme = "README.md"
 requires-python = ">=3.12"
-dynamic = ["dependencies", "optional-dependencies"]
+dynamic = ["dependencies"]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8,<10",
+    "PyYAML>=6,<7",
+    "openapi-spec-validator>=0.7,<1",
+    "jsonschema>=4,<5",
+    "build>=1,<2",
+]
 
 [project.scripts]
 susi-brain = "susi_brain.cli:main"
@@ -34,19 +43,17 @@ packages = [
 "susi_brain.shared.web.docs" = "docs"
 
 [tool.setuptools.dynamic]
-dependencies = {file = ["src/requirements.txt"]}
-
-[tool.setuptools.dynamic.optional-dependencies]
-dev = {file = ["requirements-dev.txt"]}
+dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.package-data]
-"susi_brain" = ["README.md", "requirements.txt", "swagger.yaml"]
+"susi_brain" = ["README.md", "swagger.yaml"]
 "susi_brain.chat" = ["fixtures/*.png"]
 "susi_brain.shared" = ["NOTICE.md", "licenses/*.txt"]
 "susi_brain.shared.web.docs" = [
     "*.css", "*.html", "*.js", "*.svg", "css/*.css", "fonts/*.woff2", "img/*.png", "img/*.webp",
-    "vendor/swagger-ui/*",
+    "package.json", "ui/*.js", "views/*.html", "vendor/swagger-ui/*",
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "test/test_chat_proxy.py", "test/test_fleet.py", "test/test_calibration.py", "test/test_compute_web.py", "test/test_monitoring.py", "test/test_daily_log.py", "test/test_speech_proxy.py", "test/test_stream_metadata.py"]
+testpaths = ["test"]
+pythonpath = ["."]

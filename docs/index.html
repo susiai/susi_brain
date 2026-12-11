@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>SUSI Brain · Self-hosted compute for SUSI Builder</title>
-  <meta name="description" content="Run chat, transcription and speech on your own inference servers. Connect SUSI Builder to one host and choose small or smart.">
+  <meta name="description" content="Run chat, transcription and speech on your own inference servers. Connect SUSI Builder to the chat, transcription and speech synthesis APIs on one host.">
   <link rel="icon" type="image/svg+xml" href="__PREFIX__/ui-assets/favicon.svg">
   <link rel="stylesheet" href="__PREFIX__/ui.css">
   <link rel="stylesheet" href="__PREFIX__/ui-assets/css/home.css">
@@ -22,6 +22,7 @@ __NAVIGATION__
         <p>The inference backend for SUSI Builder. Run it on your own machines and give your workspace one address for chat, transcription and speech.</p>
         <nav class="hero-actions" aria-label="Get started">
           <a href="#connect-builder">Connect SUSI Builder</a>
+          <a href="dashboard.html">Open dashboard</a>
           <a href="chat-configuration.html">Set up routing</a>
         </nav>
       </div>
@@ -33,17 +34,17 @@ __NAVIGATION__
       </picture>
     </header>
     <section class="home-aliases" aria-labelledby="aliases-title">
-      <div><h2 id="aliases-title">Two model IDs</h2>
-        <p>These IDs select chat groups. For managed speech, either ID uses the models you enable for transcription or synthesis.</p></div>
+      <div><h2 id="aliases-title">Chat model IDs</h2>
+        <p>Chat clients discover these routing groups at GET /v1/models.</p></div>
       <dl><div><dt>small</dt><dd>Assign lightweight chat models for quick replies.</dd></div>
-        <div><dt>smart</dt><dd>Assign capable models for demanding tasks. Rank preferred providers in each route.</dd></div></dl>
+        <div><dt>smart</dt><dd>Assign capable models for demanding tasks. Brain selects the fastest free provider assigned to the group.</dd></div></dl>
     </section>
     <section class="home-services" aria-labelledby="services-title">
       <h2 id="services-title">Set up your services</h2>
-      <p>Add an inference endpoint. Choose a group for each chat model and turn speech models on where they should serve requests. Brain balances requests using model and server load.</p>
+      <p>Assign chat models to routing groups, load local transcription models, and choose the synthesis models and voices Brain serves.</p>
       <ul>
         <li><h3>Chat</h3><p>Stream replies from Ollama or an OpenAI-compatible chat server.</p><a href="chat-configuration.html">Configure chat</a></li>
-        <li><h3>Speech to text</h3><p>Transcribe recordings on this machine or route uploads to speech providers.</p><a href="stt-configuration.html">Configure transcription</a></li>
+        <li><h3>Speech to text</h3><p>Transcribe files and microphone recordings with loaded Whisper or Vosk models on this machine.</p><a href="stt-configuration.html">Configure transcription</a></li>
         <li><h3>Text to speech</h3><p>Read text aloud in Builder over Realtime, or generate a WAV in the playground.</p><a href="tts-configuration.html">Configure synthesis</a></li>
       </ul>
       <p class="home-check">After saving, open <a href="model-overview.html">Model Overview</a> to see model assignments and live load.</p>
@@ -51,7 +52,7 @@ __NAVIGATION__
     <section id="connect-builder" aria-labelledby="builder-title">
       <div class="connection-intro">
         <h2 id="builder-title">Connect SUSI Builder</h2>
-        <p>Open <strong>Models</strong> in Builder and choose the API option for each service you want to use. Enter the address shown here and set <strong>Model ID</strong> to <code>small</code> or <code>smart</code>.</p>
+        <p>Open <strong>Models</strong> in Builder and choose the API option for each service you want to use. For chat, choose <code>small</code> or <code>smart</code>. For transcription, select a loaded STT model. For speech output, use <code>tts-1</code> for the configured default or choose an enabled synthesis model.</p>
         <p>Use an HTTPS address reachable from Builder’s browser for a remote installation. A loopback address connects to the browser’s own machine.</p>
       </div>
       <dl class="builder-addresses">
@@ -59,13 +60,13 @@ __NAVIGATION__
         <div><dt>Speech to text <span>Endpoint URL</span></dt><dd><code data-service-path="/v1/audio/transcriptions">http://127.0.0.1:8042/v1/audio/transcriptions</code></dd></div>
         <div><dt>Speech output <span>Realtime endpoint URL</span></dt><dd><code data-service-path="/v1/realtime">http://127.0.0.1:8042/v1/realtime</code></dd></div>
       </dl>
-      <p class="builder-note">In Chat, use <strong>Check connection</strong> to discover both aliases. For Speech output, choose <strong>Use SUSI Brain</strong> and <strong>Marin</strong>. Leave the key blank for anonymous access. On an Apple Silicon Mac with local Ollama and no speech settings, Brain prepares <code>phonon:de</code> the first time you read text aloud.</p>
+      <p class="builder-note">In Chat, use <strong>Check connection</strong> to discover both aliases. For Speech output, choose <strong>Use SUSI Brain</strong> and <strong>Marin</strong>. Leave the key blank for anonymous access. Brain uses the selected model’s default voice for narration.</p>
     </section>
     <details class="home-install">
       <summary>Run Brain on another machine</summary>
-      <p>From a SUSI Brain checkout with Python 3.12, install the package and start the server. Local transcription also needs FFmpeg.</p>
+      <p>Install Python 3.12 and FFmpeg, then run these commands from a SUSI Brain checkout. The installation includes all built-in speech engines.</p>
       <pre><code>python3.12 -m venv .venv
-.venv/bin/python -m pip install -e .
+.venv/bin/python -m pip install -r requirements.txt -e .
 ./run.sh</code></pre>
       <p>Open <code>http://127.0.0.1:8042</code> on that machine. Save your service routes under Configuration. Brain writes them to <code>config.json</code> in the checkout.</p>
     </details>

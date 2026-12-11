@@ -6,15 +6,26 @@ import datetime
 import subprocess
 
 
+def host_resources(cpu_interval=None):
+    import psutil
+
+    return psutil.cpu_percent(interval=cpu_interval), psutil.virtual_memory(), psutil.disk_usage("/")
+
+
+def host_utilization():
+    """Take a short host sample without starting Docker processes."""
+    cpu, memory, disk = host_resources(cpu_interval=0.1)
+    return {'cpu_percent': cpu, 'memory_percent': memory.percent, 'disk_percent': disk.percent}
+
+
 def getMetricsJson():
     """Report host, CPU, RAM, disk and Docker metrics."""
     import psutil
 
     now = int(time.time())
     timestamp = datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%dT%H:%M:%S")
-    memory, disk = psutil.virtual_memory(), psutil.disk_usage("/")
+    cpu, memory, disk = host_resources()
     load = psutil.getloadavg()
-    cpu = psutil.cpu_percent()
     hostname = socket.gethostname()
     addresses = [address.address for interface in psutil.net_if_addrs().values() for address in interface
                  if address.family == socket.AF_INET and not address.address.startswith("127.")]

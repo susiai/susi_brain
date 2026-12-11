@@ -1,11 +1,10 @@
-"""Verify WAV forwarding, Ollama discovery, shared load and speech measurements."""
+"""Verify local Pocket TTS output, Realtime sessions and independent endpoint calibration."""
 
 import asyncio
 import base64
 import io
 import json
 import struct
-import threading
 import time
 import wave
 
@@ -13,9 +12,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
-from pydantic import ValidationError
-from starlette.requests import ClientDisconnect
 from starlette.websockets import WebSocketDisconnect
+
+from realtime_helpers import builder_narration, builder_session
 
 from src.tts import speech_service
 from src.calibration_api import SNAPSHOT
@@ -23,6 +22,8 @@ from src.config import ComputeSettings
 from src.main import create_compute_app
 from src.routing import endpoint_id
 from src.tts.wav import wav_header, wav_duration
+
+pytestmark = pytest.mark.usefixtures('cpu_speech_runtime', 'local_tts_doubles')
 
 PATH = '/api/v1/compute/speech'
 OLLAMA_SPEECH_PATH = '/v1/audio/speech'
@@ -79,29 +80,14 @@ def inventory():
 
 
 def payload(**changes):
-    return {'model': 'small', 'input': 'Grüße aus Compute.', **changes}
+    return {'model': 'pocket-tts', 'input': 'Grüße aus Compute.', **changes}
 
 
-def builder_session(voice='marin'):
-    return {'expires_after': {'anchor': 'created_at', 'seconds': 60}, 'session': {
-        'type': 'realtime', 'model': 'small', 'output_modalities': ['audio'], 'tools': [],
-        'audio': {'input': {'turn_detection': None},
-                  'output': {'format': {'type': 'audio/pcm', 'rate': 24000}, 'voice': voice}},
-    }}
-
-
-def builder_narration(text='Grüße aus Compute.'):
-    return {'type': 'response.create', 'response': {
-        'conversation': 'none', 'output_modalities': ['audio'], 'instructions': 'Read the user text verbatim.',
-        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': text}]}],
-    }}
-
-
-def automatic_narration(client):
+def narrate_with_builder(client):
     headers = {'Origin': ORIGIN}
     grant = client.post(REALTIME + '/client_secrets', json=builder_session(), headers=headers)
     assert grant.status_code == 200
-    with client.websocket_connect(REALTIME + '?model=small', headers=headers,
+    with client.websocket_connect(REALTIME + '?model=pocket-tts', headers=headers,
             subprotocols=['realtime', 'openai-insecure-api-key.' + grant.json()['value']]) as socket:
         assert socket.receive_json()['type'] == 'session.created'
         socket.send_json(builder_narration('Guten Morgen, dies ist eine deutsche Sprachprobe.'))
@@ -117,221 +103,66 @@ def automatic_narration(client):
                 return bytes(pcm)
 
 
-@pytest.mark.parametrize('existing_chat', [False, True])
-def test_automatic_german_narration_pulls_once_and_reuses_after_restart(monkeypatch, tmp_path, existing_chat):
-    monkeypatch.setattr('src.config.supports_local_speech', lambda: True)
-    path = tmp_path / 'config.json'
-    if existing_chat:
-        path.write_text(json.dumps({'compute': {'endpoints': ['chat-only.test:8000'], 'small': ['chat']}}))
+@pytest.fixture
+def local_model(monkeypatch):
+    import torch
     calls = []
+    class Model:
+        sample_rate = 24000
 
-    def ollama(request):
-        assert request.url.host == 'localhost' and request.url.port == 11434
-        assert 'authorization' not in request.headers
-        calls.append(request.url.path)
-        if request.url.path == '/api/version':
-            return httpx.Response(200, json={'version': '0.40.19'})
-        body = json.loads(request.content)
-        assert body['model'] == 'phonon:de'
-        if request.url.path == '/api/show':
-            return metadata() if '/api/pull' in calls else httpx.Response(404, json={'error': 'model not found'})
-        if request.url.path == '/api/pull':
-            assert body['stream'] is False
-            return httpx.Response(200, json={'status': 'success'})
-        assert request.url.path == '/v1/audio/speech' and body['voice'] == 'default'
-        assert body['input'] == 'Guten Morgen, dies ist eine deutsche Sprachprobe.'
-        return httpx.Response(200, stream=AudioChunks(), headers={'Content-Type': 'audio/wav'})
+        def get_state_for_audio_prompt(self, voice):
+            calls.append(('voice', voice))
+            return voice
 
-    for generation in range(2):
-        app = create_compute_app(config_path=path, chat_transport=httpx.MockTransport(ollama))
-        with TestClient(app) as client:
-            config = '/api/v1/compute/configuration'
-            view = client.get(config + '/tts').json()
-            assert view['models'][0]['name'] == 'phonon:de'
-            if generation == 0:
-                # Saving chat must preserve omission of both TTS settings in memory and on disk.
-                body = client.get(config).json()
-                body = {key: body[key] for key in ('revision', 'small', 'smart', 'rankings')}
-                body['endpoints'] = [{'provider': 'ollama', 'url': 'http://chat-only.test:8000/v1'}]
-                assert client.put(config, json=body).is_success
-                assert {'speech', 'tts'}.isdisjoint(json.loads(path.read_text())['compute'])
-                assert calls == []
-            assert automatic_narration(client) == audio()[44:]
-    assert calls == ['/api/show', '/api/version', '/api/pull', '/api/show', '/v1/audio/speech',
-                     '/api/show', '/v1/audio/speech']
+        def generate_audio_stream(self, state, text, stop):
+            calls.append(('generate', state, text))
+            for _ in range(2):
+                if not stop.is_set():
+                    yield torch.full((24000,), 123 / 32767)
+
+    def load(language):
+        calls.append(('load', language))
+        return Model()
+    monkeypatch.setattr(speech_service, 'load_pocket', load)
+    return calls
 
 
-def test_shared_local_download_survives_disconnect_and_respects_disable(monkeypatch, tmp_path):
-    monkeypatch.setattr('src.config.supports_local_speech', lambda: True)
-
-    async def scenario():
-        pulling, finish = asyncio.Event(), asyncio.Event()
-        pulls = []
-
-        async def ollama(request):
-            if request.url.path == '/api/show':
-                return metadata() if finish.is_set() else httpx.Response(404)
-            if request.url.path == '/api/version':
-                return httpx.Response(200, json={'version': '0.40.19'})
-            assert request.url.path == '/api/pull'
-            pulls.append(request)
-            pulling.set()
-            await finish.wait()
-            return httpx.Response(200, json={'status': 'success'})
-
-        app = create_compute_app(ComputeSettings(), config_path=tmp_path/'config.json',
-                                 chat_transport=httpx.MockTransport(ollama))
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-                transport=httpx.ASGITransport(app), base_url='http://brain') as client:
-            first = asyncio.create_task(client.post(PATH, json=payload()))
-            await asyncio.wait_for(pulling.wait(), 2)
-            second = asyncio.create_task(client.post(PATH, json=payload()))
-            await asyncio.sleep(0)
-            first.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await first
-            path = '/api/v1/compute/configuration/tts'
-            view = (await client.get(path)).json()
-            assert (await client.put(path, json=dict(revision=view['revision'], endpoints=[], models=[]))).is_success
-            finish.set()
-            assert (await second).status_code == 503
-            assert (await client.post(REALTIME + '/client_secrets', json=builder_session())).status_code == 503
-            assert len(pulls) == 1
-    asyncio.run(scenario())
+def test_pocket_discovery_drives_prefixed_synthesis(tmp_path, local_model):
+    config = ComputeSettings(tts={'voices': ['anna', 'juergen']})
+    path = '/proxy/api/v1/compute/tts/models'
+    with TestClient(create_compute_app(config, config_path=tmp_path / 'config.json'), root_path='/proxy') as client:
+        response = client.get(path)
+        assert response.headers['cache-control'] == 'no-store'
+        card, = response.json()['data']
+        assert card['id'] == card['engine'] == 'pocket-tts'
+        assert card['object'] == 'model' and card['task'] == 'text-to-speech'
+        assert card['default_voice'] == 'juergen' and card['default_language'] == 'de'
+        assert card['voices'] == {'anna': 'anna', 'juergen': 'juergen'}
+        assert card['language_mode'] == 'voice' and card['voice_languages'] == {'anna': 'en', 'juergen': 'de'}
+        assert card['languages'] == {'de': 'German', 'en': 'English'}
+        assert card['response_formats'] == ['mp3', 'wav', 'pcm'] and card['default_response_format'] == 'mp3'
+        assert (card['sample_rate_hz'], card['channels'], card['pcm_encoding']) == (24000, 1, 's16le')
+        assert card['endpoints'] == {'speech': '/proxy/api/v1/compute/tts/audio/speech',
+                                     'realtime_client_secrets': '/proxy/v1/realtime/client_secrets', 'realtime': '/proxy/v1/realtime'}
+        assert card['is_default'] and card['aliases'] == ['tts-1']
+        assert card == client.get(path + '/tts-1').json()
+        assert not card['loaded'] and not local_model
+        for other in ['small', 'smart', 'whisper-1', 'chatterbox-multilingual', 'piper/no-such-model']:
+            assert client.get(path + '/' + other).status_code == 404
+        voice = next(v for v, lang in card['voice_languages'].items() if lang == 'en')
+        response = client.post(card['endpoints']['speech'], json={
+            'model': card['id'], 'voice': voice, 'input': 'Hello.', 'response_format': 'pcm'})
+        assert response.content == audio()[44:]
+        assert ('generate', 'anna', 'Hello.') in local_model
+        after = client.get(path + '/' + card['id']).json()
+        assert after['loaded'] and after['loaded_language'] == 'en'
 
 
-def test_parallel_builder_sessions_finish_the_same_first_download(monkeypatch):
-    monkeypatch.setattr('src.config.supports_local_speech', lambda: True)
-    calls = []
-    pulling = threading.Event()
-
-    async def ollama(request):
-        calls.append(request.url.path)
-        if request.url.path == '/api/show':
-            return metadata() if finish.is_set() else httpx.Response(404)
-        if request.url.path == '/api/version':
-            return httpx.Response(200, json={'version': '0.40.19'})
-        if request.url.path == '/api/pull':
-            pulling.set()
-            await asyncio.wait_for(finish.wait(), 5)
-            return httpx.Response(200, json={'status': 'success'})
-        assert request.url.path == '/v1/audio/speech'
-        return httpx.Response(200, stream=AudioChunks(), headers={'Content-Type': 'audio/wav'})
-
-    app = create_compute_app(ComputeSettings(), chat_transport=httpx.MockTransport(ollama))
-    with TestClient(app) as client:
-        finish = asyncio.Event()
-
-        def session():
-            grant = client.post(REALTIME + '/client_secrets', json=builder_session()).json()
-            return client.websocket_connect(REALTIME + '?model=small',
-                subprotocols=['realtime', 'openai-insecure-api-key.' + grant['value']])
-
-        with session() as first, session() as second:
-            for ws in (first, second):
-                assert ws.receive_json()['type'] == 'session.created'
-                ws.send_json(builder_narration())
-                if ws is first:
-                    assert pulling.wait(2)
-            client.portal.call(finish.set)
-            for ws in (first, second):
-                pcm = bytearray()
-                while (event := ws.receive_json())['type'] != 'response.done':
-                    assert event['type'] != 'error'
-                    if event['type'] == 'response.output_audio.delta':
-                        pcm.extend(base64.b64decode(event['delta']))
-                assert pcm == audio()[44:]
-        assert calls.count('/api/pull') == 1
-        assert calls.count('/v1/audio/speech') == 2
-
-
-@pytest.mark.parametrize('settings', [
-    {'speech': []}, {'tts': None}, {'tts': {'endpoints': [], 'models': []}},
-    {'tts': {'endpoints': [{'url': 'http://localhost:11434/v1'}], 'models': [{'name': 'phonon:de', 'endpoints': []}]}},
-])
-def test_explicit_disabled_speech_never_prepares_a_model(monkeypatch, settings):
-    monkeypatch.setattr('src.config.supports_local_speech', lambda: True)
-
-    def unexpected(request):
-        pytest.fail(f'Disabled speech contacted {request.url.path}')
-
-    with TestClient(create_compute_app(ComputeSettings(**settings), chat_transport=httpx.MockTransport(unexpected))) as client:
-        assert client.post(REALTIME + '/client_secrets', json=builder_session()).status_code == 503
-        assert client.post(PATH, json=payload()).status_code == 503
-
-
-def test_setup_error_reaches_builder_and_the_next_narration_can_retry(monkeypatch):
-    monkeypatch.setattr('src.config.supports_local_speech', lambda: True)
-    pulls = []
-
-    def ollama(request):
-        if request.url.path == '/api/show':
-            return metadata() if len(pulls) == 2 else httpx.Response(404)
-        if request.url.path == '/api/version':
-            return httpx.Response(200, json={'version': '0.40.19'})
-        if request.url.path == '/api/pull':
-            pulls.append(request)
-            if len(pulls) == 1:
-                return httpx.Response(500, json={'error': 'no space left on device'})
-            return httpx.Response(200, json={'status': 'success'})
-        assert request.url.path == '/v1/audio/speech'
-        return httpx.Response(200, stream=AudioChunks(), headers={'Content-Type': 'audio/wav'})
-
-    with TestClient(create_compute_app(ComputeSettings(), chat_transport=httpx.MockTransport(ollama))) as client:
-        error = automatic_narration(client)
-        assert error['code'] == 'ollama_pull_failed' and 'no space left on device' in error['message']
-        assert automatic_narration(client) == audio()[44:]
-
-
-@pytest.mark.parametrize('version', ['0.39.0', 'unknown'])
-def test_unsupported_local_ollama_reports_the_requirement_before_pull(monkeypatch, version):
-    monkeypatch.setattr('src.config.supports_local_speech', lambda: True)
-    calls = []
-
-    def ollama(request):
-        calls.append(request.url.path)
-        if request.url.path == '/api/show':
-            return httpx.Response(404)
-        assert request.url.path == '/api/version'
-        return httpx.Response(200, json={'version': version})
-
-    with TestClient(create_compute_app(ComputeSettings(), chat_transport=httpx.MockTransport(ollama))) as client:
-        error = automatic_narration(client)
-        assert error['code'] == 'ollama_version' and '0.40.9' in error['message']
-        assert calls == ['/api/show', '/api/version']
-
-
-@pytest.mark.parametrize('voice, expected_voice', [('marin', 'default'), ('cedar', 'Fréya')])
-def test_builder_realtime_mints_origin_bound_secret_and_streams_pcm(voice, expected_voice):
-    wave_data = audio(unknown=voice == 'marin')
-
-    class OddChunks(AudioChunks):
-        async def __aiter__(self):
-            for part in (wave_data[:45], wave_data[45:47], wave_data[47:55], wave_data[55:]):
-                yield part
-
-    upstream = OddChunks()
-
-    def handler(request):
-        assert 'authorization' not in request.headers
-        if request.method == 'GET':
-            return inventory()
-        if request.url.path == '/api/show':
-            return metadata()
-        assert request.url.path == OLLAMA_SPEECH_PATH
-        assert json.loads(request.content) == payload(model='phonon:latest', voice=expected_voice,
-            response_format='wav', stream_format='audio')
-        return httpx.Response(200, stream=upstream, headers={'Content-Type': 'audio/wav'})
-
-    app = app_for(handler, endpoints=['first:11434'], susi_api_key='client-key',
-                  speech=[{'name': 'phonon', 'realtime_voices': {'cedar': 'Fréya'}}])
+@pytest.mark.parametrize('voice,expected_voice', [('marin', 'juergen'), ('anna', 'anna')])
+def test_builder_realtime_mints_origin_bound_secret_and_streams_pcm(local_model, voice, expected_voice):
+    app = app_for(lambda req: pytest.fail('Unexpected provider request'), susi_api_key='client-key')
     headers = {'Origin': ORIGIN, 'Authorization': 'Bearer client-key'}
     with TestClient(app, root_path='/proxy') as client:
-        assert client.post('/proxy/v1/audio/speech', json=payload()).status_code == 404
-        assert client.post('/proxy/v1/audio/translations').status_code == 404
-        schema = client.get('/proxy/api/v1/compute/openapi.json').json()['paths']
-        assert '/v1/audio/speech' not in schema and '/v1/audio/translations' not in schema
-        assert schema[REALTIME + '/client_secrets']['post']['x-websocket']['path'] == REALTIME
         secret_path = '/proxy' + REALTIME + '/client_secrets'
         assert client.options(secret_path, headers={'Origin': ORIGIN, 'Access-Control-Request-Method': 'POST',
             'Access-Control-Request-Headers': 'authorization,content-type'}).status_code == 200
@@ -341,7 +172,7 @@ def test_builder_realtime_mints_origin_bound_secret_and_streams_pcm(voice, expec
         assert secret.status_code == 200 and secret.headers['cache-control'] == 'no-store'
         assert secret.headers['access-control-allow-origin'] == '*'
         protocols = ['realtime', 'openai-insecure-api-key.' + secret.json()['value']]
-        url = '/proxy' + REALTIME + '?model=small'
+        url = '/proxy' + REALTIME + '?model=pocket-tts'
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(url, headers={'Origin': 'https://another.example'}, subprotocols=protocols):
                 pytest.fail('The browser origin must match the issued secret.')
@@ -358,115 +189,36 @@ def test_builder_realtime_mints_origin_bound_secret_and_streams_pcm(voice, expec
             assert event['type'] == 'response.output_audio.done'
             done = socket.receive_json()
             assert done['type'] == 'response.done' and done['response']['status'] == 'completed'
-        assert b''.join(chunks) == wave_data[44:]
-        assert upstream.closed and client.get('/proxy' + COUNTS).json()['active_connections'] == 0
+        assert b''.join(chunks) == audio()[44:]
+        assert ('voice', expected_voice) in local_model
+        assert client.get('/proxy' + COUNTS).json()['active_connections'] == 0
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(url, headers={'Origin': ORIGIN}, subprotocols=protocols):
                 pytest.fail('The client secret is single-use.')
 
 
-def test_builder_realtime_failed_stream_reports_error_and_releases_upstream():
-    upstream = AudioChunks(fail=True)
-
-    def handler(request):
-        if request.method == 'GET':
-            return inventory()
-        if request.url.path == '/api/show':
-            return metadata()
-        return httpx.Response(200, stream=upstream, headers={'Content-Type': 'audio/wav'})
-
-    with TestClient(app_for(handler, endpoints=['first:11434'])) as client:
-        token = client.post(REALTIME + '/client_secrets', json=builder_session()).json()['value']
-        with client.websocket_connect(REALTIME + '?model=small',
-                                      subprotocols=['realtime', 'openai-insecure-api-key.' + token]) as socket:
+def test_published_realtime_examples_stream_audio_anonymously(local_model):
+    with TestClient(app_for(lambda req: pytest.fail('Unexpected provider request'))) as client:
+        paths = client.get('/api/v1/compute/openapi.json').json()['paths']
+        grant_path = REALTIME + '/client_secrets'
+        operation = paths[grant_path]['post']
+        session = operation['requestBody']['content']['application/json']['example']
+        contract = operation['x-websocket']
+        grant = client.post(grant_path, json=session)
+        assert grant.status_code == 200
+        protocols = [protocol.format(value=grant.json()['value']) for protocol in contract['subprotocols']]
+        with client.websocket_connect(contract['path'], params={'model': session['session']['model']},
+                                      subprotocols=protocols) as socket:
             assert socket.receive_json()['type'] == 'session.created'
-            socket.send_json(builder_narration())
-            assert socket.receive_json()['type'] == 'response.created'
-            while (event := socket.receive_json())['type'] == 'response.output_audio.delta':
-                pass
-            assert event == {'type': 'error', 'error': {'code': 'speech_stream_failed',
-                                                        'message': 'The speech server returned incomplete audio.'}}
-        assert upstream.closed and client.get(COUNTS).json()['active_connections'] == 0
-
-
-def test_builder_realtime_disconnect_releases_the_active_speech_reservation():
-    released = threading.Event()
-
-    class WaitingAudio(AudioChunks):
-        async def __aiter__(self):
-            yield self.data[:46]
-            await asyncio.sleep(60)
-
-        async def aclose(self):
-            await super().aclose()
-            released.set()
-
-    upstream = WaitingAudio()
-
-    def handler(request):
-        if request.method == 'GET':
-            return inventory()
-        if request.url.path == '/api/show':
-            return metadata()
-        return httpx.Response(200, stream=upstream, headers={'Content-Type': 'audio/wav'})
-
-    with TestClient(app_for(handler, endpoints=['first:11434'])) as client:
-        token = client.post(REALTIME + '/client_secrets', json=builder_session()).json()['value']
-        with client.websocket_connect(REALTIME + '?model=small',
-                                      subprotocols=['realtime', 'openai-insecure-api-key.' + token]) as socket:
-            assert socket.receive_json()['type'] == 'session.created'
-            socket.send_json(builder_narration())
-            assert socket.receive_json()['type'] == 'response.created'
-            assert socket.receive_json()['type'] == 'response.output_audio.delta'
-            assert client.get(COUNTS).json()['active_connections'] == 1
-            socket.close()
-            assert released.wait(timeout=2)
-            assert client.get(COUNTS).json()['active_connections'] == 0
-
-
-@pytest.mark.parametrize('unknown', [False, True])
-def test_wav_stream_auth_prefix_alias_cleanup_monitoring_and_cors(unknown, tmp_path):
-    data, streams, calls = audio(unknown=unknown), [], []
-    def handler(request):
-        calls.append((request.method, request.url.path))
-        assert request.url.host == 'ollama.example'
-        assert request.headers['authorization'] == 'Bearer endpoint-secret'
-        assert request.headers['x-request-id'] == 'speech-test'
-        assert 'cookie' not in request.headers
-        if request.method == 'GET':
-            assert request.url.path == '/prefix/v1/models'
-            return inventory()
-        if request.url.path == '/prefix/api/show':
-            assert json.loads(request.content) == {'model': 'phonon:latest'}
-            return metadata()
-        assert request.url.path == '/prefix/v1/audio/speech'
-        assert json.loads(request.content) == payload(model='phonon:latest', voice='freya', response_format='wav', stream_format='audio')
-        stream = AudioChunks(data)
-        streams.append(stream)
-        return httpx.Response(200, stream=stream, headers={'Content-Type': 'audio/wav', 'Set-Cookie': 'private=cookie'})
-    app = app_for(handler, endpoints=[{'url': 'https://ollama.example/prefix/v1', 'api_key': 'endpoint-secret'}],
-                  request_log_directory=tmp_path / 'logs')
-    with TestClient(app, root_path='/gateway') as client:
-        assert client.get('/gateway' + CALIBRATION).json()['speech_models'] == [{'name': 'phonon', 'voice': 'default'}]
-        assert not calls
-        response = client.post('/gateway' + PATH, json=payload(voice='freya'), headers={
-            'Authorization': 'Bearer caller-secret', 'Cookie': 'caller=secret', 'X-Request-ID': 'speech-test', 'Origin': 'https://client.example'})
-        assert response.status_code == 200 and response.content == data
-        assert response.headers['content-type'] == 'audio/wav'
-        assert 'set-cookie' not in response.headers
-        assert 'x-compute-target' not in response.headers
-        assert client.get('/gateway' + COUNTS).json()['active_connections'] == 0
-        rows = client.get('/gateway/api/v1/compute/monitoring/requests').json()['requests']
-        row = next(row for row in rows if row['path'] == PATH)
-        assert row['model_group'] == 'small' and row['model'] == 'phonon:latest' and row['response_bytes'] == len(data)
-        assert row['state'] == 'completed'
-    assert all(stream.closed for stream in streams)
-    archive = next((tmp_path / 'logs').glob('*.jsonl')).read_text()
-    assert 'Grüße' not in archive and 'secret' not in archive and 'Fréya' not in archive
-    restored = create_compute_app(app.state.settings, chat_transport=httpx.MockTransport(handler))
-    with TestClient(restored) as client:
-        rows = client.get('/api/v1/compute/monitoring/requests', params={'path': PATH}).json()['requests']
-        assert len(rows) == 1 and rows[0]['model_group'] == 'small'
+            assert client.get('/api/v1/compute/monitoring/workload').json()['open_realtime_sessions'] == 1
+            socket.send_json(contract['client-event-example'])
+            pcm = bytearray()
+            while (event := socket.receive_json())['type'] != 'response.done':
+                assert event['type'] in contract['server-events'] and event['type'] != 'error', event
+                if event['type'] == 'response.output_audio.delta':
+                    pcm.extend(base64.b64decode(event['delta'], validate=True))
+            assert pcm == audio()[44:]
+        assert client.get('/api/v1/compute/monitoring/workload').json()['open_realtime_sessions'] == 0
 
 
 @pytest.mark.parametrize('body', [None, {}, payload(model='phonon'), payload(model='unknown'), payload(input=' '),
@@ -479,113 +231,6 @@ def test_invalid_requests_never_contact_servers(body):
     with TestClient(app_for(unexpected)) as client:
         response = client.post(PATH, json=body)
     assert response.status_code == 400 and 'error' in response.json()
-
-
-@pytest.mark.parametrize('value', [[''], ['space name'], ['a' * 257], ['phonon', 'phonon:latest'],
-    [{'name': 'phonon', 'voice': '\n'}], [{'name': 'phonon', 'unknown': True}]])
-def test_invalid_speech_configuration(value):
-    with pytest.raises(ValidationError):
-        ComputeSettings(speech=value)
-    with pytest.raises(ValidationError):
-        ComputeSettings(speech=['phonon'], small=['phonon:latest'])
-
-
-@pytest.mark.parametrize('mode,status', [('not_speech', 503), ('voice', 503), ('metadata_redirect', 503),
-    ('metadata_invalid', 503), ('metadata_timeout', 503), ('redirect', 502), ('connection', 502), ('timeout', 504),
-    ('not_wav', 502), ('wrong_rate', 502), ('empty', 502), ('too_large', 502), ('rate_limit', 429)])
-def test_errors_do_not_retry_and_release_every_reservation(mode, status, monkeypatch):
-    posts = []
-    def handler(request):
-        if request.method == 'GET':
-            return inventory()
-        if request.url.path.endswith('/api/show'):
-            if mode == 'not_speech':
-                return httpx.Response(200, json={'capabilities': ['completion']})
-            if mode == 'metadata_redirect':
-                return httpx.Response(302, headers={'Location': 'https://foreign.example/steal'})
-            if mode == 'metadata_invalid':
-                return httpx.Response(200, json={'capabilities': ['speech'], 'voices': [12]})
-            if mode == 'metadata_timeout':
-                raise httpx.ReadTimeout('private failure')
-            return metadata(['default'])
-        posts.append(request.url.host)
-        if mode == 'redirect':
-            return httpx.Response(307, headers={'Location': 'https://foreign.example/steal'})
-        if mode == 'connection':
-            raise httpx.ConnectError('private failure')
-        if mode == 'timeout':
-            raise httpx.ReadTimeout('private failure')
-        if mode == 'rate_limit':
-            return httpx.Response(429, json={'error': {'message': 'busy'}}, headers={'Retry-After': '12'})
-        content = b'not wav' if mode == 'not_wav' else b'' if mode == 'empty' else audio()
-        if mode == 'wrong_rate':
-            content = bytearray(content); struct.pack_into('<I', content, 24, 16000)
-        return httpx.Response(200, content=bytes(content), headers={'Content-Type': 'audio/wav'})
-    if mode == 'too_large':
-        monkeypatch.setattr(speech_service, 'MAX_AUDIO_BYTES', 100)
-    with TestClient(app_for(handler)) as client:
-        response = client.post(PATH, json=payload(voice='missing' if mode == 'voice' else 'default'))
-        assert client.get(COUNTS).json()['active_connections'] == 0
-    assert response.status_code == status
-    assert 'private' not in response.text and 'foreign' not in response.text
-    assert len(posts) <= 1
-    if mode == 'rate_limit':
-        assert response.headers['retry-after'] == '12'
-
-
-@pytest.mark.parametrize('first_task', ['chat', 'speech'])
-def test_simultaneous_chat_and_speech_choose_the_other_endpoint(first_task):
-    async def scenario():
-        entered, release, posts = asyncio.Event(), asyncio.Event(), []
-        async def handler(request):
-            if request.method == 'GET':
-                return inventory()
-            if request.url.path.endswith('/api/show'):
-                return metadata()
-            posts.append((request.url.host, request.url.path))
-            if len(posts) == 1:
-                entered.set(); await release.wait()
-            if request.url.path.endswith('/audio/speech'):
-                return httpx.Response(200, stream=AudioChunks(), headers={'Content-Type': 'audio/wav'})
-            return httpx.Response(200, json={'model': 'chat'})
-        app = app_for(handler)
-        routing = app.state.calibration.chat.routing
-        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://local') as client:
-            async def call(kind):
-                return await client.post(PATH if kind == 'speech' else '/v1/chat/completions',
-                    json=payload() if kind == 'speech' else {'model': 'small', 'messages': [{'role': 'user', 'content': 'Hello'}]})
-            first = asyncio.create_task(call(first_task))
-            await asyncio.wait_for(entered.wait(), 1)
-            assert routing.snapshot()['endpoints'][0]['active_connections'] == 1
-            second = await call('speech' if first_task == 'chat' else 'chat')
-            assert second.status_code == 200 and posts[1][0] == 'second'
-            assert routing.snapshot()['active_connections'] == 1
-            release.set()
-            assert (await first).status_code == 200
-            assert routing.snapshot()['active_connections'] == 0
-    asyncio.run(scenario())
-
-
-def test_audio_disconnect_and_midstream_failure_close_and_release_without_json():
-    async def scenario(fail):
-        app = app_for(lambda request: None)
-        routing = app.state.calibration.chat.routing
-        endpoint = routing.endpoints[0]
-        upstream = AudioChunks(fail=fail)
-        response = speech_service.WaveStream(httpx.Response(200, stream=upstream), upstream.__aiter__(),
-            audio()[:46], wav_header(audio()), routing.reserve(endpoint, 'phonon:latest'))
-        sent = []
-        async def send(message):
-            sent.append(message)
-            if not fail and message['type'] == 'http.response.body':
-                raise OSError('client disconnected')
-        async def receive():
-            return {'type': 'http.disconnect'}
-        with pytest.raises(httpx.ReadError if fail else ClientDisconnect):
-            await response({'type': 'http', 'asgi': {'spec_version': '2.4'}}, receive, send)
-        assert upstream.closed and routing.snapshot()['active_connections'] == 0
-        assert all(b'error' not in message.get('body', b'') for message in sent)
-    asyncio.run(scenario(False)); asyncio.run(scenario(True))
 
 
 def wait(client):
@@ -636,13 +281,6 @@ def test_speech_calibration_default_scope_order_metrics_voices_and_routing():
             assert record['metrics']['audio_duration_seconds'] == 2
             assert record['metrics']['real_time_factor'] == pytest.approx(.5)
             assert 'tokens_per_second' not in record['metrics']
-        # At equal load, the fastest calibrated exact voice wins.
-        first, second = calibration.chat.endpoints
-        calibration.results[endpoint_id(second)]['phonon:latest']['metrics']['real_time_factor'] = .1
-        response = client.post(PATH, json=payload())
-        assert response.is_success
-        assert client.get('/api/v1/compute/monitoring/requests', params={'path': PATH}).json()['requests'][0]['endpoint_id'] == endpoint_id(second)
-        assert client.get(COUNTS).json()['active_connections'] == 0
     assert all(stream.closed for stream in streams)
 
 
@@ -772,82 +410,152 @@ def test_mixed_chat_and_speech_calibration_finishes_all_features_before_speed():
         assert client.get(COUNTS).json()['active_connections'] == 0
 
 
-def test_explicit_tts_routes_balance_wav_and_realtime_and_show_only_synthesis_targets():
-    seen = []
-    servers = ['https://one.test/api/v1', 'https://two.test/api/v1']
-    def handler(request):
-        assert request.url.host in ('one.test', 'two.test')
-        assert request.headers['authorization'] == 'Bearer voice-key'
-        if request.url.path == '/api/v1/models':
-            return httpx.Response(200, json={'data': [{'id': 'voice-pro'}, {'id': 'voice-lite'}]})
-        assert request.url.path == '/api/v1/audio/speech'
-        data = json.loads(request.content)
-        assert data['voice'] == 'coral' and data['response_format'] == 'wav' and 'stream_format' not in data
-        seen.append((request.url.host, data['model']))
-        return httpx.Response(200, stream=AudioChunks(), headers={'Content-Type': 'audio/wav'})
+def test_local_formats_and_configured_voices(local_model, tmp_path):
+    path = tmp_path / 'config.json'
+    path.write_text(json.dumps({'compute': {'tts': {'endpoints': [{'url': 'https://unused.invalid/v1'}],
+                                                   'models': [{'name': 'old'}]}}}))
+    app = create_compute_app(config_path=path, chat_transport=httpx.MockTransport(lambda req: pytest.fail('Unexpected upstream')))
+    config = '/api/v1/compute/configuration/tts'
+    with TestClient(app) as client:
+        original = client.get(config).json()
+        assert original['synthesis']['default_voice'] == 'juergen'
+        assert 'endpoints' not in original and local_model == []
+        edit = {'revision': original['revision'], 'synthesis': {'voices': ['alba', 'anna'], 'default_voice': 'anna'}}
+        assert client.put(config, json=edit).status_code == 200
+        assert client.put(config, json=edit).status_code == 409
+        for model, fmt, voice in [('pocket-tts', 'wav', 'anna'), ('tts-1', 'pcm', 'alba'), ('pocket-tts', 'mp3', 'anna')]:
+            data = payload(model=model)
+            if fmt != 'mp3':
+                data.update(voice=voice, response_format=fmt)
+            result = client.post('/v1/audio/speech', json=data)
+            assert result.status_code == 200
+            if fmt == 'mp3':
+                assert result.headers['content-type'] == 'audio/mpeg' and result.content.startswith(b'ID3')
+            elif fmt == 'pcm':
+                assert result.content == audio()[44:]
+            else:
+                assert result.content == audio(unknown=True)
+            assert ('generate', voice, data['input']) in local_model
+        assert local_model.count(('load', 'english')) == 1
+        assert local_model.count(('voice', 'anna')) == 1
+        assert client.post(PATH, json=payload()).content == audio(unknown=True)
+        for name in ('juergen', '/tmp/voice', 'https://invalid.test'):
+            assert client.post(PATH, json=payload(voice=name)).status_code == 400
+        assert client.get('/api/v1/compute/monitoring/tts').json()['loaded_language'] == 'english'
+    with TestClient(create_compute_app(config_path=path)) as client:
+        assert client.get(config).json()['synthesis'] == {'enabled': True, 'pocket_enabled': True, 'default_model': 'pocket-tts',
+            'piper_models': {}, 'default_voice': 'anna', 'voices': ['alba', 'anna'], 'chatterbox_enabled': False,
+            'chatterbox_language': 'de', 'chatterbox_voice': 'builtin'}
+        assert client.post(PATH, json=payload()).content == audio(unknown=True)
 
-    pool = {'endpoints': [{'url': url, 'api_key': 'voice-key'} for url in servers],
-            'models': [{'name': 'voice-pro', 'alias': 'reader', 'ranking': 5, 'voice': 'coral'},
-                       {'name': 'voice-lite', 'alias': 'reader', 'voice': 'coral', 'endpoints': [servers[0]]}]}
-    with TestClient(app_for(handler, tts=pool)) as client:
-        for _ in range(2):
-            result = client.post(PATH, json=payload(model='small'))
-            assert result.status_code == 200 and result.content == audio()
-            assert 'x-compute-target' not in result.headers and seen[-1][1] == 'voice-pro'
-        session = builder_session()
-        session['session']['model'] = 'small'
-        token = client.post(REALTIME + '/client_secrets', json=session).json()['value']
-        with client.websocket_connect(REALTIME + '?model=small', subprotocols=['realtime', 'openai-insecure-api-key.' + token]) as socket:
-            assert socket.receive_json()['type'] == 'session.created'
-            socket.send_json(builder_narration())
-            assert socket.receive_json()['type'] == 'response.created'
-            while (event := socket.receive_json())['type'] == 'response.output_audio.delta':
-                pass
-            assert event['type'] == 'response.output_audio.done'
-            assert socket.receive_json()['response']['status'] == 'completed'
-        assert seen == [('one.test', 'voice-pro'), ('two.test', 'voice-pro'), ('one.test', 'voice-lite')]
-        monitor = client.get('/api/v1/compute/monitoring/tts').json()['endpoints']
-        assert [row['url'] for row in monitor] == servers
-        assert len(monitor[1]['models']) == 1 and monitor[1]['models'][0]['default_voice'] == 'coral'
-        assert all(row['active_requests'] == 0 for row in monitor)
 
-
-def test_alias_resolves_voice_after_selecting_the_provider_for_builder_and_wav():
-    urls = ['http://one.test/v1', 'http://two.test/v1']
-    pool = {'endpoints': [{'url': url} for url in urls], 'models': [
-        {'name': 'voice-a', 'alias': 'smart', 'voice': 'alba', 'endpoints': urls[:1]},
-        {'name': 'voice-b', 'alias': 'smart', 'voice': 'brio', 'endpoints': urls[1:]},
-    ]}
-    sent = []
-
-    def provider(request):
-        model = 'voice-a' if request.url.host == 'one.test' else 'voice-b'
-        if request.method == 'GET':
-            return httpx.Response(200, json={'data': [{'id': model}]})
-        data = json.loads(request.content)
-        sent.append((data['model'], data['voice']))
-        return httpx.Response(200, stream=AudioChunks(), headers={'Content-Type': 'audio/wav'})
-
-    with TestClient(app_for(provider, tts=pool)) as client:
-        models = client.get('/v1/models').json()
-        assert models['object'] == 'list' and [m['id'] for m in models['data']] == ['small', 'smart']
-        assert client.post(PATH, json=payload(model='voice-a')).status_code == 400
-        assert client.post(PATH, json=payload(model='small')).content == audio()
-        assert client.post(PATH, json=payload(model='smart')).content == audio()
-        session = builder_session('marin')
-        session['session']['model'] = 'smart'
-        grant = client.post(REALTIME + '/client_secrets', json=session).json()
-        with client.websocket_connect(REALTIME + '?model=smart',
-                subprotocols=['realtime', 'openai-insecure-api-key.' + grant['value']]) as socket:
-            assert socket.receive_json()['session']['model'] == 'smart'
-            socket.send_json(builder_narration())
-            while (event := socket.receive_json())['type'] != 'response.done':
-                assert event['type'] != 'error'
-        config = '/api/v1/compute/configuration/tts'
-        view = client.get(config).json()
-        off = {'revision': view['revision'], 'endpoints': [{'url': url, 'provider': 'openai'} for url in urls],
-               'models': [dict(model, endpoints=[]) for model in view['models']]}
-        assert client.put(config, json=off).is_success
+def test_disabled_and_model_load_failure(monkeypatch):
+    with TestClient(create_compute_app(ComputeSettings(tts={'enabled': False}))) as client:
         assert client.post(PATH, json=payload()).status_code == 503
-        assert client.post(REALTIME + '/client_secrets', json=session).status_code == 503
-    assert sent == [('voice-a', 'alba'), ('voice-b', 'brio'), ('voice-a', 'alba')]
+        assert client.post(REALTIME + '/client_secrets', json=builder_session()).status_code == 503
+    def unavailable(language):
+        raise OSError('Model download failed.')
+    monkeypatch.setattr(speech_service, 'load_pocket', unavailable)
+    with TestClient(create_compute_app(ComputeSettings())) as client:
+        for _ in range(2):
+            assert client.post(PATH, json=payload()).json()['error']['code'] == 'voice_unavailable'
+        assert narrate_with_builder(client)['code'] == 'voice_unavailable'
+
+
+def test_offline_bundle_installation_and_voice_loading(tmp_path, monkeypatch, local_model):
+    import zipfile
+    from pocket_tts import TTSModel
+    config_path = tmp_path / 'config.json'
+    app = create_compute_app(ComputeSettings(susi_api_key='operator', tts={'default_voice': 'alba'}), config_path=config_path)
+    path = '/api/v1/compute/configuration/tts'
+    bundle = path + '/bundles/english'
+    auth = {'Authorization': 'Bearer operator'}
+    def packed(names):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w') as archive:
+            for name in names:
+                archive.writestr(name, b'test data')
+        return data.getvalue()
+    valid = packed(['model.safetensors', 'tokenizer.json', 'voices/anna.safetensors'])
+    with TestClient(app) as client:
+        assert client.put(bundle, content=valid).status_code == 401
+        assert client.put(bundle, content=valid, headers={**auth, 'Origin': 'https://other.invalid'}).status_code == 403
+        assert client.put(bundle, content=packed(['../untrusted']), headers=auth).status_code == 422
+        assert client.get(path).json()['installed'] == {}
+        assert client.put(bundle, content=valid, headers=auth).status_code == 201
+        assert client.put(bundle, content=valid, headers=auth).status_code == 409
+        assert client.get(path).json()['installed'] == {'english': ['anna']}
+        folder = tmp_path / 'pocket-models/english'
+        def load(config):
+            from pathlib import Path
+            recipe = json.loads(Path(config).read_text())
+            assert recipe['weights_path'] == str(folder / 'model.safetensors')
+            assert recipe['flow_lm']['lookup_table']['tokenizer_path'] == str(folder / 'tokenizer.json')
+            return speech_service.load_pocket('offline')
+        monkeypatch.setattr(TTSModel, 'load_model', load)
+        response = client.post(PATH, json=payload(voice='anna'))
+        assert response.content == audio(unknown=True)
+        assert ('voice', folder / 'voices/anna.safetensors') in local_model
+        card = client.get('/api/v1/compute/tts/models/pocket-tts').json()
+        assert 'anna' in card['voices'] and 'alba' not in card['voices']
+        assert card['default_voice'] is None and card['default_voice_aliases'] == []
+        missing = client.post(PATH, json=payload(voice='alba'))
+        assert missing.status_code == 503 and 'alba' in missing.json()['error']['message']
+
+
+@pytest.mark.parametrize(('previous', 'expected', 'enabled'), [
+    ({'default_model': 'pocket-tts'}, 'pocket-tts', True),
+    ({'default_model': 'neutts-nano-german'}, 'pocket-tts', True),
+    ({'default_model': 'neutts-nano-german', 'pocket_enabled': False,
+      'piper_models': {'de_DE-thorsten-high': 0}}, 'piper/de_DE-thorsten-high', True),
+    ({'default_model': 'neutts-nano-german', 'pocket_enabled': False,
+      'chatterbox_enabled': True}, 'chatterbox-multilingual', True),
+    ({'default_model': 'neutts-nano-german', 'pocket_enabled': False}, 'pocket-tts', False),
+])
+def test_retired_synthesizer_configuration(tmp_path, previous, expected, enabled):
+    path = tmp_path / 'config.json'
+    path.write_text(json.dumps({'compute': {'tts': {**previous, 'neutts_enabled': True}}}))
+    with TestClient(create_compute_app(config_path=path)) as client:
+        config = '/api/v1/compute/configuration/tts'
+        snapshot = client.get(config).json()
+        synthesis = snapshot['synthesis']
+        assert synthesis['default_model'] == expected
+        assert synthesis['enabled'] is enabled
+        assert 'neutts_enabled' not in synthesis
+        retired = 'neutts-nano-german'
+        assert client.get('/api/v1/compute/tts/models/' + retired).status_code == 404
+        assert retired not in [row['id'] for row in client.get('/api/v1/compute/tts/models').json()['data']]
+        edit = {'revision': snapshot['revision'], 'synthesis': {**synthesis, 'neutts_enabled': True}}
+        assert client.put(config, json=edit).status_code == 422
+
+
+def test_http_and_realtime_update_same_model_throughput(local_model):
+    with TestClient(create_compute_app(ComputeSettings())) as client:
+        path = '/api/v1/compute/monitoring/performance'
+        assert client.get(path).json()['tts']['pocket-tts']['samples'] == 0
+        assert client.post('/v1/audio/speech', json=payload(model='tts-1', response_format='wav')).is_success
+        assert narrate_with_builder(client) == audio()[44:]
+        metric = client.get(path).json()['tts']['pocket-tts']
+        assert metric['samples'] == 2 and metric['value'] > 0 and metric['updated_at']
+
+
+def test_synthesized_audio_is_archived_as_delivered(local_model):
+    base = '/api/v1/compute/monitoring/access/tts'
+    with TestClient(create_compute_app(), base_url='http://localhost', client=('127.0.0.1', 42)) as client:
+        response = client.post('/v1/audio/speech', json=payload(response_format='pcm'))
+        assert response.status_code == 200 and len(response.content) > 65536
+        pcm = narrate_with_builder(client)
+        page = client.get(base).json()
+        rows = {r['path']: r for r in page['operations']}
+        for path in ('/v1/audio/speech', REALTIME):
+            row = rows[path]
+            assert row['model'] == 'pocket-tts/german/juergen'
+            stored = client.get(f'{base}/{page["day"]}/{row["id"]}/response')
+            assert stored.status_code == 200
+            if path == REALTIME:
+                frames = [json.loads(line) for line in stored.content.splitlines()]
+                events = [json.loads(frame['text']) for frame in frames if frame['type'] == 'websocket.send']
+                chunks = [base64.b64decode(event['delta']) for event in events if event['type'] == 'response.output_audio.delta']
+                assert b''.join(chunks) == pcm
+            else:
+                assert stored.content == response.content

@@ -3,24 +3,15 @@
 import ipaddress
 import json
 import os
-import platform
 import re
 from pathlib import Path
-from typing import Annotated, Generic, Literal, TypeVar
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, field_validator, model_validator
 from .chat.llm_client import Endpoint
+from .stt.models import TranscriptionModels
+from .tts.models import SynthesisSettings
 from .shared.config.settings import AppSettings, read_config
-
-
-ModelAlias = Literal['small', 'smart']
-MODEL_ALIASES = ('small', 'smart')
-LOCAL_SPEECH_MODEL = 'phonon:de'
-LOCAL_OLLAMA_API = 'http://localhost:11434/v1'
-
-
-def supports_local_speech():
-    return platform.system() == 'Darwin' and platform.machine() == 'arm64'
 
 
 def default_data_path():
@@ -150,6 +141,9 @@ class ChatModel(BaseModel):
             raise ValueError("Model names must not contain whitespace or control characters.")
         return value
 
+    def allows_endpoint(self, endpoint):
+        return self.endpoints is None or endpoint.url in self.endpoints
+
 
 def speech_model_key(name):
     """Ollama treats a missing tag as :latest."""
@@ -191,44 +185,6 @@ class SpeechModel(BaseModel):
         return values
 
 
-class AudioModel(ChatModel):
-    alias: str | None = Field(default=None, max_length=256, exclude=True, deprecated=True,
-        description='Accepted from older configurations. Both public model IDs use the same enabled speech routes.')
-
-
-class SynthesisModel(AudioModel, SpeechModel):
-    """A routable voice model with its default voice and Realtime voice mappings."""
-
-
-AudioRoute = TypeVar('AudioRoute', bound=AudioModel)
-
-
-class AudioFleet(BaseModel, Generic[AudioRoute]):
-    model_config = ConfigDict(extra='forbid', hide_input_in_errors=True)
-    endpoints: list[ChatEndpoint] = Field(max_length=32)
-    models: list[AudioRoute] = Field(max_length=128)
-
-    @model_validator(mode='after')
-    def validate_routes(self):
-        urls = {endpoint.url for endpoint in self.endpoints}
-        if len(urls) != len(self.endpoints):
-            raise ValueError('Endpoint API base URLs must be unique within the service.')
-        for model in self.models:
-            if set(model.endpoints or ()) - urls:
-                raise ValueError('Choose endpoints configured for this service.')
-        return self
-
-
-BuiltinModel = Literal['tiny', 'base', 'small', 'medium', 'large', 'en-us', 'de', 'gpt-transcribe']
-
-
-class BuiltinTranscription(BaseModel):
-    """Provider models used only when a remote STT fleet has never been configured."""
-    model_config = ConfigDict(extra='forbid')
-    small: BuiltinModel = 'tiny'
-    smart: BuiltinModel = 'base'
-
-
 class ComputeSettings(AppSettings):
     openai_api_key: SecretStr = SecretStr("")
     susi_api_key: SecretStr = SecretStr("")
@@ -238,12 +194,18 @@ class ComputeSettings(AppSettings):
     small: list[str | ChatModel] = Field(default_factory=list, max_length=128)
     rankings: ChatRankings = Field(default_factory=dict)
     speech: list[str | SpeechModel] = Field(default_factory=list, max_length=128)
-    builtin_transcription: BuiltinTranscription = Field(default_factory=BuiltinTranscription)
-    stt: AudioFleet[AudioModel] | None = None
-    tts: AudioFleet[SynthesisModel] | None = None
+    builtin_transcription: dict[str, str] | None = Field(default=None, exclude=True)
+    stt: TranscriptionModels = Field(default_factory=lambda: TranscriptionModels([]))
+    tts: SynthesisSettings = Field(default_factory=SynthesisSettings)
     model_probe_timeout_seconds: float = Field(default=3, gt=0, le=30)
     chat_timeout_seconds: float = Field(default=120, gt=0, le=600)
     speech_timeout_seconds: float = Field(default=120, gt=0, le=600)
+    transcription_max_waiting: int = Field(default=4, ge=0, le=32)
+    transcription_queue_timeout_seconds: float = Field(default=15, gt=0, le=300)
+    transcription_upload_timeout_seconds: float = Field(default=60, gt=0, le=600)
+    transcription_max_audio_seconds: int = Field(default=600, ge=1, le=3600)
+    transcription_timeout_seconds: float = Field(default=120, gt=0, le=1800)
+    transcription_load_timeout_seconds: float = Field(default=600, gt=0, le=3600)
     calibration_timeout_seconds: float = Field(default=60, gt=0, le=600)
     calibration_max_pairs: int = Field(default=1024, ge=1, le=16384)
     request_log_capacity: int = Field(default=10000, ge=1, le=100000)
@@ -257,16 +219,13 @@ class ComputeSettings(AppSettings):
         for model in (*self.smart, *self.small):
             if isinstance(model, ChatModel) and 'ranking' in model.model_fields_set:
                 self.rankings.setdefault(model.name.lower(), model.ranking)
-        speech = {speech_model_key(model.name) for model in self.speech_models}
-        if speech.intersection(speech_model_key(model.name) for group in ('smart', 'small') for model in self.chat_models(group)):
-            raise ValueError('Speech models must be separate from the smart/small chat groups.')
         urls = {endpoint.url for endpoint in self.chat_endpoints}
         for group in ('smart', 'small'):
             if any(set(model.endpoints or ()) - urls for model in self.chat_models(group)):
                 raise ValueError('Model routes must reference configured endpoint URLs.')
         return self
 
-    @field_validator("endpoints", "smart", "small", "rankings", "speech", "stt", "tts", "builtin_transcription", mode="before")
+    @field_validator("endpoints", "smart", "small", "rankings", "speech", "stt", "tts", mode="before")
     @classmethod
     def parse_lists(cls, value):
         if isinstance(value, str):
@@ -274,6 +233,56 @@ class ComputeSettings(AppSettings):
                 raise ValueError("Chat configuration lists must fit within 64 KiB.")
             value = json.loads(value)
         return value
+
+    @model_validator(mode='before')
+    @classmethod
+    def migrate_local_audio(cls, values):
+        values = dict(values)
+
+        tts = cls.parse_lists(values.get('tts'))
+        if (isinstance(tts, dict) and set(tts) == {'endpoints', 'models'}
+                and isinstance(tts['endpoints'], list) and isinstance(tts['models'], list)):
+            # Previously disabled fleets stay disabled. External endpoints are retired.
+            values['tts'] = {'enabled': bool(tts['endpoints'] and any(
+                isinstance(row, dict) and row.get('endpoints') != [] for row in tts['models']))}
+        elif isinstance(tts, dict) and ('neutts_enabled' in tts or tts.get('default_model') == 'neutts-nano-german'):
+            # We exclude NeuTTS Nano German because access to its NeuCodec decoder is gated.
+            tts = tts.copy()
+            tts.pop('neutts_enabled', None)
+            if tts.get('default_model') == 'neutts-nano-german':
+                if tts.get('pocket_enabled', True):
+                    tts['default_model'] = 'pocket-tts'
+                elif isinstance(tts.get('piper_models'), dict) and tts['piper_models']:
+                    tts['default_model'] = 'piper/' + next(iter(tts['piper_models']))
+                elif tts.get('chatterbox_enabled'):
+                    tts['default_model'] = 'chatterbox-multilingual'
+                else:
+                    # The retired model was the only selection. Leave synthesis offline.
+                    tts.update(enabled=False, pocket_enabled=True, default_model='pocket-tts')
+            values['tts'] = tts
+        elif tts is None:
+            values['tts'] = {'enabled': cls.parse_lists(values.get('speech')) != []}
+
+        legacy = cls.parse_lists(values.pop('builtin_transcription', None))
+        stt = cls.parse_lists(values.get('stt'))
+        if isinstance(stt, dict) and set(stt) == {'endpoints', 'models'}:
+            stt = None
+        if stt is None:
+            stt = legacy if legacy is not None else []
+        if isinstance(stt, dict) and set(stt) <= {'small', 'smart'}:
+            # Migrate old slots to their concrete weights, preserving an explicit selection once.
+            weights = []
+            for slot, default in [('small', 'tiny'), ('smart', 'base')]:
+                if slot not in stt:
+                    continue
+                name = stt[slot]
+                if name in ('de', 'en-us', 'gpt-transcribe'):
+                    name = default
+                if name not in weights:
+                    weights.append(name)
+            stt = weights
+        values['stt'] = stt
+        return values
 
     @field_validator("endpoints")
     @classmethod
@@ -332,7 +341,7 @@ class ComputeSettings(AppSettings):
         result = []
         for value in getattr(self, group):
             model = self.configured_model(value)
-            if endpoint is not None and model.endpoints is not None and endpoint.url not in model.endpoints:
+            if endpoint is not None and not model.allows_endpoint(endpoint):
                 continue
             ranking = self.rankings.get(model.name.lower(), model.ranking)
             if ranking != model.ranking:
@@ -351,33 +360,6 @@ class ComputeSettings(AppSettings):
     @property
     def speech_models(self):
         return tuple(SpeechModel(name=value) if isinstance(value, str) else value for value in self.speech)
-
-    @property
-    def automatic_local_speech(self):
-        return self.model_fields_set.isdisjoint({'tts', 'speech'}) and supports_local_speech()
-
-    def audio_endpoints(self, service):
-        fleet = getattr(self, service)
-        if fleet is not None:
-            return tuple(fleet.endpoints)
-        if service == 'tts' and self.automatic_local_speech:
-            return (ChatEndpoint(url=LOCAL_OLLAMA_API, provider='ollama'),)
-        return self.chat_endpoints if service == 'tts' and self.speech else ()
-
-    def audio_models(self, service):
-        fleet = getattr(self, service)
-        if fleet is not None:
-            return fleet.models
-        if service == 'tts' and self.automatic_local_speech:
-            return [SynthesisModel(name=LOCAL_SPEECH_MODEL)]
-        if service == 'tts':
-            return [SynthesisModel(**model.model_dump()) for model in self.speech_models]
-        return []
-
-    def active_audio_models(self, service):
-        if not self.audio_endpoints(service):
-            return []
-        return [model for model in self.audio_models(service) if model.endpoints != []]
 
     @classmethod
     def from_env(cls, **overrides):
